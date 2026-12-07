@@ -37,8 +37,8 @@ start_deck() {
   mkdir -p "$home"
   local host_args=()
   [ -n "${DECK_HOST:-}" ] && host_args=(--host "$DECK_HOST")
-  if GRILL_HOME="$home" node deck/server.mjs url --deck --timeout 1 >/dev/null 2>&1; then
-    echo "Deck already running: $(GRILL_HOME="$home" node deck/server.mjs url --deck --timeout 1)"
+  if node -e 'fetch(`http://127.0.0.1:${process.argv[1]}/projects`).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' "$port"; then
+    echo "Deck already running: http://localhost:$port/"
   elif [ "$what" = "--deck" ] && [ -n "${DECK_FOREGROUND:-}" ]; then
     exec env GRILL_HOME="$home" node deck/server.mjs serve --deck --port "$port" "${host_args[@]}"
   else

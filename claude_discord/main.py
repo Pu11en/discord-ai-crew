@@ -106,6 +106,8 @@ async def main() -> None:
     """Start the bot."""
     setup_logging()
     config = load_config()
+    # A fresh clone has no data folder yet; every database lives under it.
+    DataLayout.from_env().ensure_dirs()
     enabled_frontends = parse_frontends(config["frontends"])
 
     channel_id = int(config["channel_id"])
