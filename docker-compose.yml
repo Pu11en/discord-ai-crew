@@ -1,0 +1,21 @@
+# Run with:  docker compose up -d --build
+# First time only, log Claude Code in inside the container:
+#            docker compose run --rm crew claude
+services:
+  crew:
+    build:
+      context: .
+      args:
+        INSTALL_CODEX: "${INSTALL_CODEX:-0}"
+    init: true
+    restart: unless-stopped
+    volumes:
+      - ./.env:/app/.env:ro
+      - ${PROJECTS_DIR:-./projects}:/projects
+      - crew-data:/app/data
+      - crew-home:/home/crew
+    ports:
+      - "127.0.0.1:8793:8793"   # the Deck page: http://localhost:8793/
+volumes:
+  crew-data:
+  crew-home:

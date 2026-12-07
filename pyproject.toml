@@ -1,0 +1,102 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "claude-code-discord-bridge"
+version = "4.2.0"
+description = "discord-ai-crew: run Claude Code or Codex sessions from Discord threads, with a question page (the Deck) and a plan-first working style"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "discord.py>=2.7.1,<3.0",
+    "aiosqlite>=0.20,<1.0",
+    "python-dotenv>=1.2.2,<2.0",
+    # Rendering HTML/SVG/Markdown attachments to inline PNG previews. Optional
+    # at runtime — file_sender degrades to plain attachments if the chromium
+    # download hasn't been run (`python -m playwright install chromium`).
+    "playwright>=1.47,<2.0",
+    "markdown>=3.6,<4.0",
+]
+
+[project.optional-dependencies]
+api = ["aiohttp>=3.14.3"]
+agui = ["aiohttp>=3.14.3"]
+images = ["pillow>=12.3.0"]
+# The DeepSeek backend runs DeepSeek models on DeepSeek's own harness. Its SDK
+# pulls the harness runtime as a separate platform wheel — a large download
+# most deployments do not need — so it is opt-in. The backend names this extra
+# in the error it raises when the import is missing.
+deepseek = ["deepseek-harness-sdk>=0.1.2rc1"]
+# Voice channel receiving for personal Cogs (e.g. examples/ebibot/voice_recorder).
+# Stock discord.py only sends voice; this third-party extension adds receiving.
+voice = ["discord-ext-voice-recv>=0.5.2a179", "pynacl>=1.5.0"]
+# Discord voice messages transcribed locally (CCDB_VOICE_TRANSCRIBE=on); CPU, free.
+transcribe = ["faster-whisper>=1.2.1", "av>=11,<18"]  # av 19 dropped an open() argument it uses
+# The Teams frontend needs an inbound HTTPS listener and asymmetric JWT
+# verification. Discord deployments never call either, so they are not made to
+# carry them.
+teams = ["aiohttp>=3.14.3", "pyjwt[crypto]>=2.13.0,<3.0", "defusedxml>=0.7,<1.0"]
+
+[project.scripts]
+ccdb = "claude_discord.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["claude_discord", "claude_code_core", "claude_teams"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.16.3",
+    "aiohttp>=3.14.3",
+    "pyright>=1.1.411",
+    "pillow>=12.3.0",
+    "pyjwt[crypto]>=2.13.0,<3.0",
+    "defusedxml>=0.7,<1.0",
+    "pytest-timeout>=2.3",
+    "pytest-xdist>=3.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = [
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
+]
+# A hung test must fail with every thread's stack, not pin CI for six hours.
+timeout = 300
+timeout_method = "thread"
+markers = [
+    "real_system_context: opt out of the _build_system_context autouse patch",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]
+
+[tool.coverage.report]
+# Exclude lines that don't need coverage (type stubs, abstract methods, etc.)
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@(abc\\.)?abstractmethod",
+    "\\.\\.\\.",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Prompt text written as prose; wrapping it would change what the agent reads.
+"claude_discord/ultrabuild_briefs.py" = ["E501"]
+"claude_discord/ultraplan_workers.py" = ["E501"]

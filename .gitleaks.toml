@@ -1,0 +1,14 @@
+# gitleaks settings for this repo: the default rules, plus an allowlist for test files
+# whose "secrets" are made-up values used to prove the redaction code removes them.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake credentials used only by redaction tests"
+paths = [
+  '''tests/test_ai_setup_redaction\.py''',
+  '''tests/test_harness_audit_redaction\.py''',
+  '''tests/test_ai_setup_cog\.py''',
+  '''tests/test_my_ai_setup_view\.py''',
+  '''tests/test_ai_setup_harness_adapters\.py''',
+]

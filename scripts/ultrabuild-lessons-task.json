@@ -1,0 +1,9 @@
+{
+  "name": "ultrabuild-lessons-check",
+  "interval_seconds": 259200,
+  "anchor_time": "09:00",
+  "run_immediately": false,
+  "channel_id": "<daily-reports channel id>",
+  "working_dir": "<this repo's main checkout>",
+  "prompt": "Scheduled run: check the Ultrabuild builder's lessons. Run `python3 scripts/ultrabuild_lessons.py score` in this folder (it reads GET /api/builds, keeps or removes each lesson old enough to judge and prints one line). Reply with exactly that one line and nothing else. Decide, never ask; no Deck cards."
+}

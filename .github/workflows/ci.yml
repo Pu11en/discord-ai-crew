@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --dev
+      - name: Lint
+        run: uv run ruff check claude_discord/ claude_teams/ tests/
+      - name: Format check
+        run: uv run ruff format --check claude_discord/ claude_teams/ tests/
+      - name: Type check
+        run: uv run pyright claude_discord/ claude_teams/
+      - name: Test
+        run: uv run pytest tests/ -q -n auto
+        env:
+          HOME: ${{ runner.temp }}/fakehome
+
+  deck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Deck tests
+        working-directory: deck
+        run: node --test test/*.test.mjs
+
+  setup-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: bash -n setup.sh && bash -n scripts/start.sh
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t discord-ai-crew:ci .
+      - name: Smoke test the image
+        run: |
+          docker run --rm discord-ai-crew:ci sh -c \
+            'claude --version && node --version && uv run --no-sync python -c "import claude_discord.main" && test -x scripts/start.sh'
