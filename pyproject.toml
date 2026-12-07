@@ -33,7 +33,7 @@ deepseek = ["deepseek-harness-sdk>=0.1.2rc1"]
 # Stock discord.py only sends voice; this third-party extension adds receiving.
 voice = ["discord-ext-voice-recv>=0.5.2a179", "pynacl>=1.5.0"]
 # Discord voice messages transcribed locally (CCDB_VOICE_TRANSCRIBE=on); CPU, free.
-transcribe = ["faster-whisper>=1.2.1", "av>=11,<18"]  # av 19 dropped an open() argument it uses
+transcribe = ["faster-whisper>=1.2.1", "av>=11,<20"]  # av 19 dropped an open() argument it uses
 # The Teams frontend needs an inbound HTTPS listener and asymmetric JWT
 # verification. Discord deployments never call either, so they are not made to
 # carry them.
