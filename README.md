@@ -5,6 +5,14 @@
 You talk (or send voice messages); it plans with you, asks its questions on a simple web page
 called the **Deck**, builds what you approve, and keeps every reply short enough to read on a phone.
 
+![A voice message in Discord turns into six Deck cards, which are answered one by one and sent back to the AI in one go](docs/media/deck-demo.gif)
+
+<sub>18 seconds, made-up example (a bakery planning a booking page). [MP4 version](docs/media/deck-demo.mp4).</sub>
+
+| The Deck: each decision is a card with lettered choices and a recommended pick | A reply in Discord, with the Jog card under it |
+|---|---|
+| ![The Deck page with cards for a bakery booking page; one card shows four choices, the recommended one outlined, and a short discussion beside it](docs/media/deck.png) | ![A Discord thread: a voice message from the owner, the bot's short reply, and the Jog card saying where things stand and what's next](docs/media/discord-reply-jog.png) |
+
 - **One thread = one session.** Run several jobs at once without them stepping on each other.
 - **Plan first, then build.** New chats start in plan mode. Decisions show up as cards on the Deck
   with lettered choices and a recommended pick. You answer them in one go.
