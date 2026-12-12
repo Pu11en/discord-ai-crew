@@ -29,6 +29,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
+from .. import deck_refill, project_channels
 from .. import ultraplan_sorters as us
 from ..deck_cards import DeckError, project_root
 from ..deck_cards import writer_from_env as deck_writer_from_env
@@ -39,6 +40,7 @@ from ..ultraplan import Piece as RoutePiece
 from ..ultraplan import thread_id as ultraplan_thread_id
 from ..ultraplan_new_project import NewProjects
 from ..ultraplan_switch import uses_worker
+from ..ultraplan_workers import spoken_yes_enabled
 
 if TYPE_CHECKING:
     from .api_server import ApiServer
@@ -116,7 +118,10 @@ def post_texts(piece: us.Piece, ultraplan: int) -> tuple[str, str]:
         if piece.kind == us.UNDO:
             return undo_text(words) + (f"\n-# {mark}" if marked else "")
         return build_piece_message(
-            text=words, from_thread=ultraplan, marker=mark if marked else None
+            text=words,
+            from_thread=ultraplan,
+            marker=mark if marked else None,
+            summary=piece.extra.get("summary"),
         )
 
     full, shown = wrap(piece.text, marked=False), wrap(piece.text, marked=True)
@@ -387,10 +392,37 @@ class UltraplanSorters:
                 self.server._ultraplan_opened.pop(folder, None)
         return target
 
+    def _yes_place(self, piece: us.Piece) -> dict[str, Any] | None:
+        """Their spoken yes to an email waiting on them (``CCDB_ULTRAPLAN_SPOKEN_YES``,
+        the owner 7 Dec 2026: "For Castor, yes" and "Yes pls" never reached Chris's email).
+        Checked before the switch-over: a project back in its own chat still has its
+        worker's email waiting. A plain yes the sorter sent to a project with an email
+        waiting; or, soon after a read-back, words that only pick ("the first one"),
+        wherever the sorter put them (a reply to the bot is "here")."""
+        if not spoken_yes_enabled() or piece.kind not in (us.SEND, us.HERE, us.CARD):
+            return None
+        if piece.kind == us.CARD and piece.extra.get("card") != "unclear":
+            return None
+        pool = self._workers()
+        if pool is None:
+            return None
+        folder = os.path.normpath(piece.folder) if piece.kind == us.SEND else None
+        shown = pool.read_back_folder(piece.text)
+        if shown is not None and folder in (None, shown):
+            return {"kind": "yes", "folder": shown}
+        if folder is not None and pool.spoken_yes(folder, piece.text):
+            return {"kind": "yes", "folder": folder}
+        return None
+
     async def prepare(self, piece: us.Piece) -> dict[str, Any]:
         """Where the piece goes, saved before its first post. A chat place carries a
         point in time a little before now: a reconcile reads that chat's whole history
         since then, so "not found" means it was never posted."""
+        if piece.kind == us.SEND:  # its channel back from 💤 PARKED first (9 Dec)
+            await project_channels.unpark(self.server.bot.cogs.get("ClaudeChatCog"), piece.folder)
+        yes = self._yes_place(piece)
+        if yes is not None:
+            return yes
         if piece.kind == us.CARD:
             folder = await self._ultraplan_folder()
             if folder is None or deck_writer_from_env() is None:
@@ -425,6 +457,11 @@ class UltraplanSorters:
             if pool is None:
                 raise RuntimeError("hidden workers are off now")
             return "worker" if pool._accepted(str(place["folder"]), piece.id) else None
+        if kind == "yes":
+            pool = self._workers()
+            if pool is None:
+                raise RuntimeError("hidden workers are off now")
+            return "yes" if pool.took_yes(piece.id) else None
         chat = await self._thread_or_channel(int(place["chat"]))
         if chat is None:
             # Unreadable is not "absent": never post on a guess.
@@ -462,6 +499,12 @@ class UltraplanSorters:
                 piece=piece.id,
             )
             return f"worker:{state}"
+        if kind == "yes":
+            pool = self._workers()
+            if pool is None:
+                raise RuntimeError("hidden workers are off now")
+            done = await pool.yes(piece.text, folder=str(place["folder"]), piece=piece.id)
+            return f"yes:{done['status']}"
         cog: Any = self.server.bot.cogs.get("ClaudeChatCog")
         chat = await self._thread_or_channel(int(place["chat"]))
         if cog is None or chat is None:
@@ -510,6 +553,8 @@ class UltraplanSorters:
                     await self._report_back(piece, int(chat.id), replies[-1] if replies else None)
                 except Exception:
                     logger.warning("Ultraplan: answer not passed back", exc_info=True)
+                # Their words were handled there: a Deck tab left dry wakes its main chat.
+                await deck_refill.after_ultraplan(self.server, [piece.folder])
 
         self._keep(loop.create_task(run()))
         ids = await posted
@@ -544,8 +589,6 @@ class UltraplanSorters:
         cards = await asyncio.to_thread(count_open_cards, home, piece.folder) if home else None
         channel_id = None
         if cards:
-            from .. import project_channels
-
             cog = self.server.bot.cogs.get("ClaudeChatCog")
             channel_id = await project_channels.existing_channel_id(cog, piece.folder)
         line = status.result_line(

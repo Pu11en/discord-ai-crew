@@ -81,14 +81,18 @@ class ThreadSummaryRepository:
         async with aiosqlite.connect(self.db_path) as db:
             # COALESCE(excluded.marker, thread_summaries.marker): only advance the
             # marker when the caller supplies one; otherwise keep the old value.
+            # A write is never stamped before the newest stored one: when the system
+            # clock is stepped back, ties go to rowid below, so pruning still drops the
+            # oldest summary.
             await db.execute(
                 """
-                INSERT INTO thread_summaries (summary_key, summary, marker)
-                VALUES (?, ?, ?)
+                INSERT INTO thread_summaries (summary_key, summary, marker, updated_at)
+                VALUES (?, ?, ?, MAX(datetime('now', 'localtime'),
+                    COALESCE((SELECT MAX(updated_at) FROM thread_summaries), '')))
                 ON CONFLICT(summary_key) DO UPDATE SET
                     summary = excluded.summary,
                     marker = COALESCE(excluded.marker, thread_summaries.marker),
-                    updated_at = datetime('now', 'localtime')
+                    updated_at = excluded.updated_at
                 """,
                 (summary_key, summary, marker),
             )

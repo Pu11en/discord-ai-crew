@@ -80,6 +80,7 @@ class Sorter:
         self.delays = delays or {}
         self.prompts: list[str] = []
         self.started: list[float] = []
+        self.finished: list[float] = []
         self.override: dict[int, str] = {}
 
     async def __call__(self, prompt: str) -> str:
@@ -89,6 +90,7 @@ class Sorter:
         assert match is not None
         intake_id, text = int(match.group(1)), match.group(2)
         await asyncio.sleep(self.delays.get(intake_id, 0.05))
+        self.finished.append(time.monotonic())
         if intake_id in self.override:
             return self.override[intake_id]
         pieces = []
@@ -138,14 +140,14 @@ async def test_three_messages_sort_at_once_and_all_arrive(tmp_path: Path) -> Non
     sorter = Sorter(folders, delays={1: 1.0, 2: 1.0, 3: 1.0})
     poster = FakePoster()
     lane, said = _lane(tmp_path, sorter, poster)
-    start = time.monotonic()
     for n, key in enumerate(("email", "gaming", "blueharbor"), start=1):
         assert lane.take(Intake(n, f"Fix the {key} thing today.", _now()))
     await lane.drain()
-    took = time.monotonic() - start
     assert lane.peak == 3  # all three sorted side by side
     assert max(sorter.started) - min(sorter.started) < 0.5
-    assert took < 2.9  # about one sort's time (1 s); one after another would be 3 s+
+    # One after another, the second would start only after the first finished. A wall-clock
+    # limit on the whole drain failed on a busy machine (3.19 s against 2.9 s, 7 Dec 2026).
+    assert max(sorter.started) < min(sorter.finished)
     wanted = {folders["email"], folders["gaming"], folders["blueharbor"]}
     assert {p.folder for p in poster.posts} == wanted
     assert [line for line, _ in said] == ["→ email", "→ gaming", "→ blueharbor"]
@@ -395,7 +397,8 @@ async def test_new_project_is_made_and_planning_starts(
     made = tmp_path / "projects" / "garden-planner"
     assert made.is_dir()
     assert [(p.kind, p.folder) for p in poster.posts] == [(SEND, str(made))]
-    assert said[0][0] == "→ Garden Planner"
+    assert (made / ".git").is_dir() and (made / "AGENTS.md").is_file()
+    assert said[0][0] == "🆕 Started a new project: Garden Planner"  # q318 A, one line
 
 
 async def test_new_project_without_root_is_a_card(tmp_path: Path) -> None:

@@ -79,6 +79,7 @@ class DiscordBuildBridge:
         working_dir: str,
         backend: str,
         model: str,
+        effort: str = "",
     ) -> int:
         import discord as _discord
 
@@ -90,6 +91,7 @@ class DiscordBuildBridge:
                 working_dir=working_dir,
                 backend=backend,
                 model=model,
+                effort=effort,
             )
         cog: Any = self.server.bot.cogs.get("ClaudeChatCog")
         if cog is None:
@@ -100,6 +102,13 @@ class DiscordBuildBridge:
         channel = await self._channel(int(channel_id))
         if not isinstance(channel, _discord.TextChannel):
             raise RuntimeError("build sessions need a text channel")
+
+        async def set_effort(new_thread: Any) -> None:
+            # Saved as the thread's own effort, so every turn (fix rounds too) uses it.
+            settings = getattr(cog, "_backend_settings", None)
+            if effort and settings is not None:
+                await settings.set_effort(backend, effort, thread_id=new_thread.id)
+
         thread = await cog.spawn_session(
             channel,
             # Briefs carry agent-written words (cards, findings): never a ping.
@@ -111,6 +120,7 @@ class DiscordBuildBridge:
             backend=backend,
             model=model,
             voice_addressable=False,
+            before_start=set_effort,
         )
         # Recorded under the planning session (not as a helper: build parts are
         # closed by the build itself and do not use up the main's helper seats).
@@ -133,6 +143,58 @@ class DiscordBuildBridge:
         except Exception:
             logger.warning("ultrabuild: could not look up thread %s's newest part", thread_id)
             return thread_id
+
+    async def newest_chat(self, thread_id: int, project_dir: str) -> int:
+        """Where build news goes (``CCDB_ULTRABUILD_NEWEST_CHAT``): the planning chat's
+        newest part; when that is closed and no part 2 was recorded, the newest open main
+        chat of the build's project folder (The owner, 7 Dec: news reached an old chat)."""
+        newest = await self._newest(thread_id)
+        repo = self.server.session_repo
+        if repo is None:
+            return newest
+        try:
+            row = await repo.get(newest)
+            if row is None or row.is_open:
+                return newest
+            return await self._newest_main(repo, project_dir) or newest
+        except Exception:
+            logger.warning("ultrabuild: could not find the newest chat for %s", thread_id)
+            return newest
+
+    async def _newest_main(self, repo: Any, project_dir: str) -> int | None:
+        """The newest open main chat in *project_dir*: not a helper, worker, side chat or
+        handed-off part (the same tests as Ultraplan's ``find_main``, which picks the
+        oldest and skips Ultraplan). For the Discord Bot's own folder its planning chat,
+        Ultraplan, counts as one of its chats wherever Ultraplan works."""
+        from ..folder_labels import bot_folder, bot_part, folder_name
+        from ..folder_main import _is_worker, normalize
+        from ..session_family import child_ids, is_helper, load_meta
+        from ..ultraplan import _handed_off, _not_a_main
+        from ..ultraplan import thread_id as ultraplan_chat
+
+        store = self.server.settings_repo
+        folder = normalize(project_dir)
+        ultra = ultraplan_chat()
+        bots = ultra is not None and (
+            folder_name(project_dir) == bot_folder() or bool(bot_part(project_dir))
+        )
+        side = set(await child_ids(store, ultra)) if store and ultra is not None else set()
+        best: int | None = None
+        for row in await repo.open_rows():
+            tid = int(row.thread_id)
+            if not (bots and tid == ultra):
+                if normalize(row.working_dir) != folder or tid in side:
+                    continue
+                if store is not None and (
+                    is_helper(await load_meta(store, tid))
+                    or await _is_worker(store, tid)
+                    or await _handed_off(store, tid)
+                    or await _not_a_main(store, tid)
+                ):
+                    continue
+            if best is None or tid > best:  # Discord ids grow with time: newest wins
+                best = tid
+        return best
 
     async def message_session(self, thread_id: int, prompt: str) -> None:
         import discord as _discord
@@ -158,6 +220,13 @@ class DiscordBuildBridge:
         task = asyncio.create_task(_deliver())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def session_running(self, thread_id: int) -> bool:
+        """Whether a build session has a turn running now (right after a restart, none
+        of the hidden ones does)."""
+        if self.headless is not None and self.headless.owns(thread_id):
+            return self.headless.is_running(thread_id)
+        return bool(self.server._is_running(thread_id))
 
     async def stop_session(self, thread_id: int) -> bool:
         """Stop a build session's running turn and keep the session (The owner said stop)."""
@@ -207,6 +276,20 @@ class DiscordBuildBridge:
             logger.warning("ultrabuild: could not post to the Alerts channel", exc_info=True)
             return False
 
+    async def builds_post(self, text: str) -> bool:
+        """Build news in the #builds channel (``CCDB_BUILDS_CHANNEL_ID``); never a ping."""
+        import discord as _discord
+
+        if self.config.builds_channel_id is None:
+            return False
+        try:
+            channel = await self._channel(self.config.builds_channel_id)
+            await channel.send(text[:1900], allowed_mentions=_discord.AllowedMentions.none())
+            return True
+        except Exception:
+            logger.warning("ultrabuild: could not post to the #builds channel", exc_info=True)
+            return False
+
     async def show_progress(self, build: Build, text: str) -> None:
         """Quiet builds: the project's Deck tab shows each part, its state and minutes."""
         if not (self.config.quiet and self.config.deck_home):
@@ -231,6 +314,7 @@ class UltrabuildRoutes:
     def __init__(self, server: ApiServer) -> None:
         self.server = server
         self.engine: UltrabuildEngine | None = None
+        self._rearm_task: asyncio.Task[list[str]] | None = None
 
     def register(self, app: web.Application) -> None:
         app.router.add_post("/api/builds", self.start)
@@ -258,6 +342,33 @@ class UltrabuildRoutes:
         if not self.engine.config.enabled:
             return web.json_response({"error": "Ultrabuild is off on this bot"}, status=503)
         return self.engine
+
+    def start_rearm(self) -> asyncio.Task[list[str]] | None:
+        """Once Discord is ready, re-arm saved running builds' timers (bot start)."""
+        if self._rearm_task is not None:
+            return self._rearm_task
+        enabled = self.engine.config.enabled if self.engine else UltrabuildConfig.from_env().enabled
+        if not enabled:
+            return None
+
+        async def run() -> list[str]:
+            wait = getattr(self.server.bot, "wait_until_ready", None)
+            if wait is not None:
+                await wait()
+            engine = self._engine()  # after ready: the stores are wired by now
+            if isinstance(engine, web.Response):
+                return []
+            try:
+                armed = await engine.rearm()
+            except Exception:
+                logger.warning("ultrabuild: could not re-arm saved builds", exc_info=True)
+                return []
+            if armed:
+                logger.info("ultrabuild: re-armed %d running build(s)", len(armed))
+            return armed
+
+        self._rearm_task = asyncio.get_running_loop().create_task(run())
+        return self._rearm_task
 
     @staticmethod
     async def _body(request: web.Request) -> Any:

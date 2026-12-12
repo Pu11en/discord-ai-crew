@@ -136,9 +136,16 @@ async def test_card_answers_written_from_his_words_are_listed(tmp_path: Path) ->
 async def test_atlas_turn_gets_it_only_with_sorters_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import functools
+
+    from claude_discord import ultraplan_ledger
     from claude_discord.cogs import _run_helper
 
     _store(tmp_path)
+    # The ledger shows the last 24 hours around the messages' date (NOW): pin both the clock
+    # and hint()'s "now", or the test fails once 7 Dec is more than a day ago.
+    monkeypatch.setattr(ledger.time, "time", lambda: NOW)
+    monkeypatch.setattr(ultraplan_ledger, "hint", functools.partial(ultraplan_ledger.hint, now=NOW))
     monkeypatch.setenv("CCDB_ULTRAPLAN_WORKERS_DIR", str(tmp_path))
     monkeypatch.delenv("CCDB_ULTRAPLAN_SORTERS", raising=False)
     assert await _run_helper._ultraplan_ledger() is None

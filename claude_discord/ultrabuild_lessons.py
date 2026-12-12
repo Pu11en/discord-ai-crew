@@ -187,7 +187,13 @@ def add_lesson(path: Path, build_id: str, text: str, *, now: str | None = None) 
     if not text:
         return "A lesson needs some words."
     doc = read_lessons(path)
-    if sum(1 for x in doc.all() if x.build == build_id) >= MAX_PER_BUILD:
+    checklist = text.casefold().startswith("checklist:")  # one per checker miss, no cap
+    mine = [
+        x
+        for x in doc.all()
+        if x.build == build_id and not x.text.casefold().startswith("checklist:")
+    ]
+    if not checklist and len(mine) >= MAX_PER_BUILD:
         return f"Build {build_id} already has {MAX_PER_BUILD} lessons."
     if any(x.text.casefold() == text.casefold() for x in doc.active + doc.kept):
         return "That lesson is already there."

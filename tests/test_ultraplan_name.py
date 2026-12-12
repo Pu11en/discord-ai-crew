@@ -390,3 +390,79 @@ async def test_atlas_is_ultraplans_alone_and_bellatrix_is_free(bot: MagicMock) -
     assert "bellatrix" in handed_out.values(), "a normal chat can be Bellatrix"
     kept, _, _ = assign_labels([9], {9: "bellatrix"})
     assert kept == {9: "bellatrix"}
+
+
+# -- Bellatrix belongs to the Bellatrix project (CCDB_BELLATRIX_OWNED) ----
+#
+# Casey, 7 Dec 2026 (problem 6): "'Bellatrix' voice tag still shared (you said it
+# belongs only to Bellatrix)". With the flag on, the word is the bellatrix
+# folder's by default: only that project's main chat ever gets it.
+
+BELLATRIX_DIR = "/home/x/projects/bellatrix"
+OWNED = "CCDB_BELLATRIX_OWNED"
+
+
+@pytest.fixture
+def _owners_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Folder words on, as on Casey's bot; the seed never mentions Bellatrix."""
+    monkeypatch.setenv("CCDB_FOLDER_LABELS", "blue-harbor=vega,acme=pherkad")
+
+
+def test_owned_bellatrix_is_still_heard_and_seeded_for_its_folder(
+    monkeypatch: pytest.MonkeyPatch, _owners_seed: None
+) -> None:
+    from claude_discord.folder_labels import seeded
+
+    monkeypatch.setenv(OWNED, "on")
+
+    assert heard_as("Bellatrix.") == "bellatrix"
+    assert seeded()["bellatrix"] == "bellatrix"
+    monkeypatch.setenv("CCDB_FOLDER_LABELS", "blue-harbor=bellatrix,bellatrix=rigel")
+    assert seeded() == {"bellatrix": "bellatrix"}, "no seed line gives it to another folder"
+
+
+@pytest.mark.parametrize("seed", [True, False], ids=["with-folder-words", "flag-only"])
+async def test_owned_bellatrix_goes_only_to_the_bellatrix_folders_chat(
+    bot: MagicMock, monkeypatch: pytest.MonkeyPatch, seed: bool
+) -> None:
+    from tests.test_folder_labels import FakeRepo
+
+    if seed:
+        monkeypatch.setenv("CCDB_FOLDER_LABELS", "blue-harbor=vega,acme=pherkad")
+    monkeypatch.setenv(OWNED, "on")
+    bot.get_channel.side_effect = None
+    bot.get_channel.return_value = None
+    others = {100 + i: f"/home/x/projects/other-{i}" for i in range(40)}
+    others[99] = "/home/x/projects/blue-harbor"
+    repo = FakeRepo({**others, 10: BELLATRIX_DIR})
+    settings = FakeSettings({"voice_label:99": "bellatrix"})  # held from before 7 Dec
+    tagger = VoiceTagger(bot, settings, session_repo=repo)
+
+    given = [await tagger.tag_thread(_thread(tid, "chat")) for tid in others]
+    mine = await tagger.tag_thread(_thread(10, "📂 bellatrix"))
+
+    assert "bellatrix" not in given, "a chat in another folder never gets Bellatrix"
+    assert settings.store.get("voice_label:99") != "bellatrix"
+    assert mine == "bellatrix"
+    assert settings.store["voice_label:10"] == "bellatrix"
+    handed_out, _, _ = assign_labels(list(range(1, 200)), {})
+    assert "bellatrix" not in handed_out.values(), "never a free pool word"
+
+
+async def test_bellatrix_is_shared_as_before_when_the_flag_is_off(
+    bot: MagicMock, _owners_seed: None
+) -> None:
+    from claude_discord.folder_labels import seeded
+    from tests.test_folder_labels import FakeRepo
+
+    bot.get_channel.side_effect = None
+    bot.get_channel.return_value = None
+    settings = FakeSettings({"voice_label:99": "bellatrix"})
+    repo = FakeRepo({99: "/home/x/projects/other"})
+
+    assert "bellatrix" not in seeded()
+    assert await VoiceTagger(bot, settings, session_repo=repo).tag_thread(_thread(99, "x")) == (
+        "bellatrix"
+    )
+    handed_out, _, _ = assign_labels(list(range(1, 200)), {})
+    assert "bellatrix" in handed_out.values()

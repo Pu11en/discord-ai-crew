@@ -19,6 +19,10 @@ helper spawned over ``POST /api/spawn`` (``"role": "helper"``) runs headless:
 - the parent's Jog lists the helpers still working (:func:`open_helper_labels`).
 
 Off by default: other instances keep visible helper threads.
+
+With ``CCDB_HELPER_NO_REPORT_WAKE=on`` (The owner, 7 Dec: "wake the main chat so it picks
+the job back up") a helper that stops without a result wakes that chat (its newest
+part) with :func:`stopped_prompt` instead of only posting a notice nobody acts on.
 """
 
 from __future__ import annotations
@@ -38,7 +42,14 @@ from claude_code_core.memory_surface import MemoryActivity, MemorySurface
 from .cogs._run_helper import run_claude_with_config
 from .cogs.headless_backend import build_headless_runner
 from .cogs.run_config import RunConfig
-from .session_family import CHILD_PREFIX, HIDDEN_ORIGIN, is_helper, list_children, load_meta
+from .session_family import (
+    CHILD_PREFIX,
+    HIDDEN_ORIGIN,
+    MAX_SHORT_TITLE,
+    is_helper,
+    list_children,
+    load_meta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +57,19 @@ __all__ = [
     "HIDDEN_ORIGIN",
     "TranscriptSurface",
     "enabled",
+    "no_report_wake_enabled",
     "open_helper_labels",
     "reconcile_hidden_helpers",
     "run_hidden_helper",
+    "stopped_prompt",
     "transcript_dir",
 ]
 
 ENV = "CCDB_HELPERS_HIDDEN"
 TRANSCRIPT_ENV = "CCDB_HELPERS_TRANSCRIPT_DIR"
+NO_REPORT_WAKE_ENV = "CCDB_HELPER_NO_REPORT_WAKE"
+#: The wake a stopped helper sends is filed under this, so it reports once.
+STOPPED_WAKE_ID = "stopped-without-report"
 #: How much of a helper's last words reach the parent when it stops without a result.
 MAX_LAST_WORDS = 300
 
@@ -63,6 +79,11 @@ _ON = frozenset({"1", "on", "true", "yes"})
 def enabled(env: Mapping[str, str] | None = None) -> bool:
     values = os.environ if env is None else env
     return values.get(ENV, "").strip().lower() in _ON
+
+
+def no_report_wake_enabled(env: Mapping[str, str] | None = None) -> bool:
+    values = os.environ if env is None else env
+    return values.get(NO_REPORT_WAKE_ENV, "").strip().lower() in _ON
 
 
 def transcript_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -189,6 +210,54 @@ def last_words(reply: str | None) -> str:
     return text or "(it said nothing)"
 
 
+def stopped_notice(name: str, words: str) -> str:
+    """The line the parent chat shows when its helper stopped without a report."""
+    return f"⚠️ Your helper stopped without a report: **{name}**\nIts last words: {words}"
+
+
+def stopped_prompt(*, name: str, words: str) -> str:
+    """The turn a helper that stopped without a report starts in the chat that opened it."""
+    return (
+        f"{stopped_notice(name, words)}\n"
+        "[SESSION FAMILY — from the bot: your hidden helper's turn ended without a "
+        "result, so the bot closed it]\n"
+        "This is the bot's note, not the person and not another AI session asking you "
+        "something. Pick the job back up now: see what it got done (its last words, "
+        "its transcript), then finish it yourself or start a new helper for what is "
+        "left. Tell the person only what changed for them."
+    )
+
+
+def crew_title(job: str, crew: str | None) -> str:
+    """``check prices`` + ``vega`` -> ``check prices (Vega)`` (q436 C: the plain job
+    plus the crew word of the project it helps). No crew word: the job unchanged.
+    A long job is cut so the crew word always fits a helper's short title."""
+    text = " ".join(str(job or "").split())
+    word = (crew or "").strip().capitalize()
+    tail = f" ({word})"
+    if not word or not text or text.lower().endswith(tail.lower()):
+        return text
+    room = MAX_SHORT_TITLE - len(tail)
+    if len(text) > room:
+        text = text[:room].rstrip()
+    return text + tail
+
+
+async def crew_word_for(store: Any, folder: str | None) -> str:
+    """The crew word of the project in ``folder`` (``folder_labels.crew_words``), or ""."""
+    from . import folder_labels
+
+    name = folder_labels.folder_name(folder)
+    if not name:
+        return ""
+    try:
+        words = await folder_labels.crew_words(store)
+    except Exception:
+        logger.warning("crew words unreadable for a helper title", exc_info=True)
+        return ""
+    return str(words.get(name) or "")
+
+
 def short_title(title: str) -> str:
     """``helper for lyra: check prices`` → ``check prices``."""
     text = " ".join(str(title or "").split())
@@ -200,9 +269,18 @@ def short_title(title: str) -> str:
 
 
 async def open_helper_labels(
-    store: Any, repo: Any, parent_id: int, *, now: dt.datetime | None = None
+    store: Any,
+    repo: Any,
+    parent_id: int,
+    *,
+    now: dt.datetime | None = None,
+    folders: Container[str] | None = None,
 ) -> tuple[str, ...]:
-    """The parent's helpers still working, in plain words: ``check prices (12 min)``."""
+    """The parent's helpers still working, in plain words: ``check prices (12 min)``.
+
+    ``folders`` (lowercase folder names, Jog by folder): only helpers working in one
+    of them; a helper in another folder shows under that folder instead (The owner, 5 Dec).
+    """
     if store is None or repo is None:
         return ()
     moment = now or dt.datetime.now(dt.UTC)
@@ -214,6 +292,8 @@ async def open_helper_labels(
         if not is_helper(meta):
             # A side chat in the same folder is listed under the main too; it is not
             # a helper (The owner, 5 Dec: the email manager showed as Ultraplan's helper).
+            continue
+        if folders is not None and not await _works_in(repo, member.thread_id, folders):
             continue
         label = short_title(member.title)
         started = meta.get("started_at")
@@ -227,6 +307,17 @@ async def open_helper_labels(
                 label += f" ({minutes} min)"
         labels.append(label)
     return tuple(labels)
+
+
+async def _works_in(repo: Any, thread_id: int, folders: Container[str]) -> bool:
+    """Is the session's project folder one of ``folders``? (No folder known: yes.)"""
+    from .deck_status import project_root
+
+    record = await repo.get(thread_id)
+    working_dir = getattr(record, "working_dir", None)
+    if not isinstance(working_dir, str) or not working_dir:
+        return True
+    return project_root(working_dir).name.lower() in folders
 
 
 #: Why a hidden helper found open at startup stopped: its run died with the bot.

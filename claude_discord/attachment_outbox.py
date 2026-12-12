@@ -17,6 +17,8 @@ from weakref import WeakValueDictionary
 
 from claude_code_core.frontend import ConversationSurface, Notice, NoticeLevel, OutboundFile
 
+from . import youtube_links
+
 logger = logging.getLogger(__name__)
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -74,8 +76,13 @@ async def deliver_pending(surface: ConversationSurface, marker: Path) -> None:
                 path = Path(paths[0])
                 if not path.is_absolute():
                     path = marker.parent / path
-                await _send_cards(surface, path)
-                await surface.deliver_files([OutboundFile(path=str(path), display_name=path.name)])
+                if youtube_links.enabled() and youtube_links.is_oversize(path):
+                    await youtube_links.deliver_oversize(surface, path, marker.parent.name)
+                else:
+                    await _send_cards(surface, path)
+                    await surface.deliver_files(
+                        [OutboundFile(path=str(path), display_name=path.name)]
+                    )
                 paths = paths[1:]
                 _checkpoint(pending, paths)
             pending.unlink(missing_ok=True)

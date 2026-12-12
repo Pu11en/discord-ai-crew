@@ -435,3 +435,116 @@ def test_summary_cuts_cleanly_near_250_characters() -> None:
     assert len(cut) <= us.MAX_SUMMARY + 1
     assert cut.endswith("word…")
     assert "  " not in cut
+
+
+# -- dots on the pinned board (jog-dots, q417 A) ------------------------------------
+
+
+def test_board_dots_show_quiet_needs_you_stuck_and_working(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    snap = us.collect(
+        now=NOW,
+        workers={
+            "Acme gaming": {"folder": folders["Acme-gaming"], "state": "working"},
+            "Acme email": {"folder": folders["acme-email-system"], "state": "stuck"},
+        },
+        deck=[{"folder": folders["discord-ai-crew"], "open": 3}],
+        reports=[
+            {
+                "folder": folders["blue-harbor"],
+                "project": "Blue Harbor",
+                "short": "Logo done.",
+                "at": NOW - 60,
+            },
+        ],
+    )
+    body = us.board_text(snap, now=NOW).split("\n", 1)[1]
+    assert body == (
+        "\n🟡 **Needs you**\n• **Discord ai crew:** 3 cards on the Deck"
+        "\n\n🔴 **Stuck**\n• **Acme email:** its worker is stuck"
+        "\n\n🟢 **Working**\n• **Acme gaming:** worker on it"
+        "\n\n⚪ **Quiet**\n• **Blue Harbor:** done: Logo done."
+    )
+
+
+def test_board_without_the_flag_is_unchanged(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CCDB_JOG_DOTS", raising=False)
+    snap = us.collect(now=NOW, deck=[{"folder": folders["blue-harbor"], "open": 1}])
+    assert "🔴 **Needs you**" in us.board_text(snap, now=NOW)
+    assert "⚪" not in us.board_text(snap, now=NOW)
+
+
+def test_board_dots_put_a_stopped_build_part_under_stuck(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    build = {
+        "project_dir": folders["blue-harbor"],
+        "title": "Logo",
+        "state": "running",
+        "parts": [{"state": "stopped"}, {"state": "building"}],
+    }
+    body = us.board_text(us.collect(now=NOW, builds=[build]), now=NOW)
+    assert "🔴 **Stuck**\n• **Blue harbor:** 1 build part stopped" in body
+    assert "🟡 **Needs you**\n• nothing" in body
+
+
+def test_board_dots_show_an_idle_project_under_quiet(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    old = {
+        "folder": folders["blue-harbor"],
+        "project": "Blue Harbor",
+        "short": "x",
+        "at": NOW - 13 * 3600,
+    }
+    snap = us.collect(
+        now=NOW,
+        workers={
+            "Blue Harbor": {"folder": folders["blue-harbor"], "running": False, "pending": False}
+        },
+        deck=[{"folder": folders["blue-harbor"], "open": 0}],
+        reports=[old],
+    )
+    body = us.board_text(snap, now=NOW)
+    assert "⚪ **Quiet**\n• **Blue Harbor:** nothing going on" in body
+    # Flag off: the idle project still stays off the board, as before.
+    monkeypatch.delenv("CCDB_JOG_DOTS")
+    assert "Blue Harbor" not in us.board_text(snap, now=NOW)
+    assert snap.projects == []
+
+
+def test_board_dots_show_a_build_with_only_merged_parts_as_needs_you(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    build = {
+        "project_dir": folders["blue-harbor"],
+        "title": "Logo",
+        "state": "running",
+        "parts": [{"state": "merged"}, {"state": "passed"}],
+    }
+    body = us.board_text(us.collect(now=NOW, builds=[build]), now=NOW)
+    assert "🟢 **Working**\n• nothing" in body
+    assert (
+        "🟡 **Needs you**\n• **Blue harbor:** build Logo done, waiting to merge or go live" in body
+    )
+
+
+def test_board_dots_keep_a_deck_only_project_under_quiet_after_its_last_card(
+    folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    one = us.board_text(
+        us.collect(now=NOW, deck=[{"folder": folders["blue-harbor"], "open": 1}]), now=NOW
+    )
+    assert "🟡 **Needs you**\n• **Blue harbor:** 1 card on the Deck" in one
+    snap = us.collect(now=NOW, deck=[{"folder": folders["blue-harbor"], "open": 0}])
+    assert "⚪ **Quiet**\n• **Blue harbor:** nothing going on" in us.board_text(snap, now=NOW)
+    monkeypatch.delenv("CCDB_JOG_DOTS")
+    assert "Blue harbor" not in us.board_text(snap, now=NOW)

@@ -23,7 +23,9 @@
 //   url      --session DIR | --deck [--timeout S] [--all]    print the running server's url (from server.json);
 //                                                   --all also prints the LAN URL when the server exposes one
 //   patch    --session DIR [--file P]               apply a JSON patch (stdin, or the file P) to state.json: merge,
-//                                                   validate, write atomically, print one short summary line
+//                                                   validate, write atomically, print one short summary line;
+//                                                   a question with id "next" gets the next free card number
+//                                                   across every tab (the line then lists them as "ids")
 //   token    [--rotate]                             print where the saved LAN token lives (never the token);
 //                                                   --rotate replaces it (the old phone link stops working)
 //   ui       [--controls hidden|shown]              print the page prefs in GRILL_HOME/ui.json; --controls shows or
@@ -36,7 +38,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import tty from "node:tty";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { rankCards } from "./answer-first.mjs";
 
@@ -144,7 +146,25 @@ const waitsOnHim = (q) => isOpen(q) && !isInfo(q);
 
 // ---- pictures on cards: a question's `image` is a file directly inside its session folder ----
 // One rule for the schema (validateState), patch (the file must exist) and GET /image/<name>.
-const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", svg: "image/svg+xml" };
+const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", svg: "image/svg+xml", mp4: "video/mp4", webm: "video/webm" };
+// A card's picture may be a video (The owner, 12 Dec: "preview the videos on the deck"). Videos are streamed
+// with Range support: phones (iOS Safari) only play a <video> whose server answers byte ranges.
+function sendPicture(req, res, file, headers) {
+  const type = IMAGE_TYPES[path.extname(file).slice(1).toLowerCase()];
+  const size = fs.statSync(file).size;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+  let start = 0, end = size - 1, code = 200;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = Number(m[1]); if (m[2]) end = Math.min(Number(m[2]), size - 1); }
+    else { start = Math.max(0, size - Number(m[2])); }
+    if (start > end || start >= size) { res.writeHead(416, { "content-range": `bytes */${size}` }); return res.end(); }
+    code = 206;
+  }
+  res.writeHead(code, { "content-type": type, "cache-control": "no-store", "accept-ranges": "bytes", "content-length": end - start + 1,
+    ...(code === 206 ? { "content-range": `bytes ${start}-${end}/${size}` } : {}), ...headers });
+  if (req.method === "HEAD") return res.end();
+  fs.createReadStream(file, { start, end }).pipe(res);
+}
 const IMAGE_NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.(${Object.keys(IMAGE_TYPES).join("|")})$`, "i");
 const imageName = (v) => typeof v === "string" && IMAGE_NAME.test(v);
 // The name rule already rules out slashes. realpath rules out a symlink that leads outside, and
@@ -606,7 +626,7 @@ function cmdServe(o) {
       const file = imagePath(session, name);
       if (!file) return json(res, 404, { error: "no such image" });
       // nosniff + sandbox CSP: an SVG opened on its own (a new tab) cannot run script or reach /state.
-      return send(res, 200, fs.readFileSync(file), IMAGE_TYPES[path.extname(file).slice(1).toLowerCase()], {
+      return sendPicture(req, res, file, {
         "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
       });
     }
@@ -669,7 +689,7 @@ function cmdServe(o) {
       // The merged card's image is "<session id>/<file>"; the page sends it as one escaped segment.
       let name = null;
       try { name = decodeURIComponent(pathname.slice("/image/".length)); } catch { /* bad escape: not found */ }
-      return sendDeckImage(res, p, name);
+      return sendDeckImage(req, res, p, name);
     }
     if (req.method === "POST" && pathname === "/send") {
       if (!originOk(req, u)) return json(res, 403, { error: "cross-origin request rejected" });
@@ -723,12 +743,12 @@ function cmdServe(o) {
     return seqs;
   }
   // name is "<session id>/<file>" on the project's tab.
-  function sendDeckImage(res, p, name) {
+  function sendDeckImage(req, res, p, name) {
     const cut = typeof name === "string" ? name.indexOf("/") : -1;
     const s = p && cut > 0 ? p.sessions.find((x) => x.id === name.slice(0, cut)) : null;
     const file = s ? imagePath(s.session, name.slice(cut + 1)) : null;
     if (!file) return json(res, 404, { error: "no such image" });
-    return send(res, 200, fs.readFileSync(file), IMAGE_TYPES[path.extname(file).slice(1).toLowerCase()], {
+    return sendPicture(req, res, file, {
       "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
     });
   }
@@ -744,7 +764,7 @@ function cmdServe(o) {
       let name = null;
       try { name = decodeURIComponent(pathname.slice("/image/".length)); } catch { /* bad escape: not found */ }
       const cut = typeof name === "string" ? name.indexOf("/") : -1;
-      return sendDeckImage(res, cut > 0 ? projects.find((x) => x.key === name.slice(0, cut)) : null, cut > 0 ? name.slice(cut + 1) : null);
+      return sendDeckImage(req, res, cut > 0 ? projects.find((x) => x.key === name.slice(0, cut)) : null, cut > 0 ? name.slice(cut + 1) : null);
     }
     if (req.method === "POST" && pathname === "/send") {
       if (!originOk(req, u)) return json(res, 403, { error: "cross-origin request rejected" });
@@ -914,6 +934,8 @@ function cmdUrl(o) {
 //   agent, visual: merge one level (visual.thread and visual.queued append)
 //   questions: keyed by id. A known id merges one level (its thread appends). An unknown id
 //     with a title is a new question, appended with defaults; without a title it is an error.
+//     A full new card (title, round and rec) on a known id with another title is refused, so a
+//     clashing number never merges into an old card. Id "next" takes a free number (cmdPatch).
 //   terms: keyed by term; a known term is replaced whole, a new one appended
 //   any other key: replaced whole
 // Before the merge, the server stamps the times the agent leaves out (see stampTimes).
@@ -991,7 +1013,11 @@ function patchQuestions(current, list) {
   for (const p of list) {
     if (!isObj(p) || typeof p.id !== "string" || !p.id) bad("every question entry in a patch needs a string id");
     const i = qs.findIndex((q) => isObj(q) && q.id === p.id);
-    if (i >= 0) { qs[i] = mergeOne(qs[i], p, p.id, THREAD); continue; }
+    if (i >= 0) {
+      const asNew = p.title != null && p.round != null && p.rec != null;
+      if (asNew && p.title !== qs[i].title) bad(`card ${p.id} already exists with another title (${JSON.stringify(oneLine(qs[i].title))}), so the new card was not added; give it id "next" for a free number`);
+      qs[i] = mergeOne(qs[i], p, p.id, THREAD); continue;
+    }
     if (p.title == null) {
       const ids = qs.map((q) => q && q.id).join(", ") || "none yet";
       bad(`no question ${JSON.stringify(p.id)} in state.json (ids: ${ids}); a new question needs round, title, and rec`);
@@ -1138,7 +1164,7 @@ function validateState(s) {
         for (const k of ["pros", "cons"]) check(r, k, strs, `${where}.${k} must be an array of strings`);
       });
     }
-    for (const k of ["durable", "updated"]) check(q, k, bool, `${w}.${k} must be true or false`);
+    for (const k of ["durable", "updated", "answered_for_you"]) check(q, k, bool, `${w}.${k} must be true or false`);
     if ("thread" in q) messages(q.thread, `${w}.thread`);
   });
   if ("visual" in s) {
@@ -1171,6 +1197,47 @@ function validateImagesExist(session, p) {
   }
 }
 
+// ---- card numbers: one lock protocol with the bot (deck_cards.py) and plan mode (deck.py) ----
+// GRILL_HOME/.card-ids.lock is a persistent flock file (never deleted) guarding the counter
+// GRILL_HOME/.card-ids.json {"top": N}, the highest number handed out. A new number is
+// max(highest qN on any tab, top) + 1, so numbers never repeat across projects.
+// Every patch also holds GRILL_HOME/.patch.lock around its whole read/modify/write of state.json.
+// Order is always card-ids then patch: the bot holds .card-ids.lock while it calls `patch` with
+// explicit ids, so a patch without "next" takes only .patch.lock and never waits on the bot.
+// Node has no flock, so `patch` runs itself again under flock(1) (util-linux, same lock as fcntl.flock).
+const NEXT_ID = "next";
+const idsLockFile = path.join(HOME, ".card-ids.lock");
+const idsFile = path.join(HOME, ".card-ids.json");
+const patchLockFile = path.join(HOME, ".patch.lock");
+const LOCK_WAIT_S = "60", LOCK_BUSY = 75;
+function relockPatch(session, text, wantsIds) {
+  fs.mkdirSync(HOME, { recursive: true });
+  const lock = (file) => ["-w", LOCK_WAIT_S, "-E", String(LOCK_BUSY), file];
+  const args = [...(wantsIds ? [...lock(idsLockFile), "flock"] : []), ...lock(patchLockFile), process.execPath, SELF, "patch", "--session", session];
+  const r = spawnSync("flock", args, { input: text, stdio: ["pipe", "inherit", "inherit"], env: { ...process.env, GRILL_PATCH_LOCKED: wantsIds ? "ids" : "patch" } });
+  if (r.error) die(`could not take the Deck's write lock (flock: ${r.error.code || oneLine(r.error.message)}); state.json unchanged`, 1);
+  if (r.status === LOCK_BUSY) die(`the Deck stayed busy for ${LOCK_WAIT_S} s (another writer holds its lock); state.json unchanged`, 1);
+  process.exit(r.status ?? 1);
+}
+function topCardId() {
+  let top = 0;
+  for (const key of subdirs(sessionsDir)) for (const id of subdirs(path.join(sessionsDir, key))) {
+    let st;
+    try { st = JSON.parse(fs.readFileSync(path.join(sessionsDir, key, id, "state.json"), "utf8")); } catch { continue; }
+    for (const q of isObj(st) && Array.isArray(st.questions) ? st.questions : []) {
+      const m = isObj(q) && /^q(\d+)$/.exec(String(q.id));
+      if (m) top = Math.max(top, Number(m[1]));
+    }
+  }
+  return top;
+}
+function nextCardIds(count) {
+  let kept = 0;
+  try { const t = JSON.parse(fs.readFileSync(idsFile, "utf8")).top; if (Number.isInteger(t) && t > 0) kept = t; } catch { /* no counter yet */ }
+  const first = Math.max(topCardId(), kept) + 1;
+  return Array.from({ length: count }, (_, i) => `q${first + i}`);
+}
+
 function cmdPatch(o) {
   const session = mustSession(o);
   const file = path.join(session, "state.json");
@@ -1188,6 +1255,16 @@ function cmdPatch(o) {
   let p;
   try { p = JSON.parse(text); } catch (e) { die(`the patch is not valid JSON (state.json unchanged): ${oneLine(e.message)}`); }
   if (!fs.existsSync(file)) die(`no state.json in ${session}; \`new\` creates it`);
+  const wantsIds = isObj(p) && Array.isArray(p.questions) && p.questions.some((q) => isObj(q) && q.id === NEXT_ID);
+  const held = process.env.GRILL_PATCH_LOCKED;
+  if (!held) return relockPatch(session, text, wantsIds);
+  if (wantsIds && held !== "ids") die('a question with id "next" needs the card-id lock; run patch without GRILL_PATCH_LOCKED');
+  let ids = [];
+  if (wantsIds) {
+    ids = nextCardIds(p.questions.filter((q) => isObj(q) && q.id === NEXT_ID).length);
+    let n = 0;
+    p = { ...p, questions: p.questions.map((q) => (isObj(q) && q.id === NEXT_ID ? { ...q, id: ids[n++] } : q)) };
+  }
   let state;
   try { state = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { die(`state.json in ${session} is not valid JSON, so it was not patched: ${oneLine(e.message)}`); }
   let next;
@@ -1198,10 +1275,12 @@ function cmdPatch(o) {
       : `could not apply the patch (state.json unchanged): ${oneLine(e.message)}`);
   }
   let bytes;
+  // The counter first: a number it hands out is never handed out again, even if the write fails.
+  if (ids.length) try { writeJson(idsFile, { top: Number(ids.at(-1).slice(1)) }); } catch (e) { die(`could not save the card counter: ${e.code || oneLine(e.message)}`, 1); }
   try { bytes = writeJson(file, next); } catch (e) { die(`could not write state.json: ${e.code || oneLine(e.message)}`, 1); }
   // One short line, never the state itself: keeping the state out of the agent's context is the point.
   const qs = next.questions;
-  print({ ok: true, questions: qs.length, open: qs.filter(isOpen).length, handled: Number(next.agent && next.agent.handled) || 0, bytes });
+  print({ ok: true, questions: qs.length, open: qs.filter(isOpen).length, handled: Number(next.agent && next.agent.handled) || 0, bytes, ...(ids.length ? { ids } : {}) });
 }
 
 const o = parseArgs(process.argv.slice(2));

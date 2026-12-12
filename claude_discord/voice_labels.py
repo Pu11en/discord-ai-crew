@@ -29,6 +29,7 @@ Without that, tags would run out in a week.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Collection, Mapping
 
@@ -73,6 +74,8 @@ SPOKEN_LABELS: tuple[str, ...] = (
     "zaurak",
     "algol",
     "menkar",
+    # Back in the pool when Ultraplan became Atlas (The owner, 5 Dec 2026: "Bellatrix
+    # is now free"); the Bellatrix project's alone with ``OWNED_ENV`` on (7 Dec).
     "bellatrix",
 )
 
@@ -118,6 +121,21 @@ _POOL = frozenset(SPOKEN_LABELS)
 #: mishearings stay in ``LABEL_ALIASES``.
 ULTRAPLAN_LABEL = "atlas"
 ULTRAPLAN_TITLE = "Ultraplan"
+
+
+#: Bellatrix belongs only to the Bellatrix project (The owner, 7 Dec 2026: "you said
+#: it belongs only to Bellatrix"). With this on, the word stays a tag the voice
+#: layer hears, but it is never handed out as a free word: it is the bellatrix
+#: folder's word by default (``folder_labels.seeded``), so only that project's main
+#: chat gets it. Off: Bellatrix is a shared pool word as before.
+OWNED_ENV = "CCDB_BELLATRIX_OWNED"
+_OWNED_BY_FOLDER = {"bellatrix": "bellatrix"}
+
+
+def owned_labels() -> dict[str, str]:
+    """Folder name -> the word only that folder's chat may hold; empty when off."""
+    on = os.environ.get(OWNED_ENV, "").strip().lower() in {"1", "true", "on", "yes"}
+    return dict(_OWNED_BY_FOLDER) if on else {}
 
 
 def heard_as(spoken: str) -> str | None:
@@ -188,7 +206,7 @@ def assign_labels(
     # for as long as it lives, and the two schemes would coexist indefinitely.
     existing = {tid: label for tid, label in existing.items() if label in _POOL}
     pins = {tid: word for tid, word in (pinned or {}).items() if tid in visible}
-    kept = set(reserved) | set(pins.values())
+    kept = set(reserved) | set(pins.values()) | set(owned_labels().values())
     labels = {
         tid: label
         for tid, label in existing.items()

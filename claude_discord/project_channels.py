@@ -29,6 +29,10 @@ first use and reused after that.
 - Old threads stay where they are. Folders under a hidden directory (worktrees in
   ``~/.local/state``) never get a channel. Any Discord failure falls back to the
   channel the caller would have used.
+- Parked channels (9 Dec 2026): quiet projects' channels sit in the 💤 PARKED category
+  (``CCDB_PARKED_CATEGORY_ID``). Before Ultraplan's words reach such a project
+  (:func:`unpark`), and when a chat opens there, its channel moves back under PROJECTS
+  (same channel, never a second one). Unset: nothing moves.
 
 Off by default: other instances keep one channel for every chat.
 """
@@ -56,10 +60,14 @@ __all__ = [
     "in_projects_category",
     "load_icons",
     "match_folders",
+    "parked_category_id",
+    "unpark",
 ]
 
 ENV = "CCDB_PROJECT_CHANNELS"
 CATEGORY_ENV = "CCDB_PROJECTS_CATEGORY_ID"
+PARKED_ENV = "CCDB_PARKED_CATEGORY_ID"
+PRODUCTS_ENV = "CCDB_PRODUCTS_CATEGORY_ID"
 ICONS_ENV = "CCDB_PROJECT_ICONS_FILE"
 DEFAULT_ICONS_FILE = "data/project-icons.json"
 DEFAULT_ICON = "📂"
@@ -81,10 +89,30 @@ def _tag_words() -> frozenset[str]:
     return frozenset(SPOKEN_LABELS) | {ULTRAPLAN_LABEL}
 
 
+def _id_from(env: str) -> int | None:
+    raw = os.environ.get(env, "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
 def category_id() -> int | None:
     """The PROJECTS category id, or None when unset or not a number."""
-    raw = os.environ.get(CATEGORY_ENV, "").strip()
-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+    return _id_from(CATEGORY_ENV)
+
+
+def products_category_id() -> int | None:
+    """The PRODUCTS category id (The owner, 9 Dec: a group between DISCORD BOT and PROJECTS for
+    their products); its channels count as project channels. None when unset."""
+    return _id_from(PRODUCTS_ENV)
+
+
+def project_category_ids() -> set[int]:
+    """PROJECTS plus PRODUCTS: the categories whose channels are project channels."""
+    return {cid for cid in (category_id(), products_category_id()) if cid is not None}
+
+
+def parked_category_id() -> int | None:
+    """The 💤 PARKED category id, or None when unset (nothing is moved back then)."""
+    return _id_from(PARKED_ENV)
 
 
 def enabled() -> bool:
@@ -152,7 +180,8 @@ def channel_name(
         return ""
     icon = (load_icons() if icons is None else icons).get(slug, DEFAULT_ICON)
     tag = (seeded_tags() if tags is None else tags).get(slug)
-    return f"{icon}-{slug}-{tag}" if tag else f"{icon}-{slug}"
+    # A word equal to the folder adds nothing ('bellatrix-bellatrix'), so it is left out.
+    return f"{icon}-{slug}-{tag}" if tag and tag != slug else f"{icon}-{slug}"
 
 
 def _bare(name: str) -> str:
@@ -195,7 +224,7 @@ def _wanted_name(name: str, slug: str, icons: Mapping[str, str], tag: str | None
         prefix = name[: len(name) - len(bare)]
     else:
         prefix = f"{DEFAULT_ICON}-"
-    return f"{prefix}{slug}-{tag}" if tag else f"{prefix}{slug}"
+    return f"{prefix}{slug}-{tag}" if tag and tag != slug else f"{prefix}{slug}"
 
 
 def _eligible(working_dir: str) -> bool:
@@ -220,7 +249,7 @@ def in_projects_category(channel: Any) -> bool:
     target = getattr(channel, "parent", None) if hasattr(channel, "parent_id") else channel
     if target is None:
         return False
-    return getattr(target, "category_id", None) == category_id()
+    return getattr(target, "category_id", None) in project_category_ids()
 
 
 class ProjectChannels:
@@ -263,6 +292,9 @@ class ProjectChannels:
             return None
         slug = folder_slug(working_dir)
         channels = list(getattr(category, "text_channels", []))
+        products = await self._products()
+        if products is not None:
+            channels = list(getattr(products, "text_channels", [])) + channels
         for tagged in (False, True):
             for channel in channels:
                 if _names_slug(str(channel.name), slug, tagged=tagged):
@@ -277,15 +309,64 @@ class ProjectChannels:
             return {}
         return _with_bot(await folder_labels.folder_words(self._store))
 
-    async def _category(self) -> Any:
-        cid = category_id()
+    async def _category(self, cid: int | None = None, label: str = "PROJECTS") -> Any:
+        cid = category_id() if cid is None else cid
         category = self._bot.get_channel(cid) if cid is not None else None
         if category is None and cid is not None:
             category = await self._bot.fetch_channel(cid)
         if category is None or not hasattr(category, "create_text_channel"):
-            logger.warning("PROJECTS category %s is not a category", cid)
+            logger.warning("%s category %s is not a category", label, cid)
             return None
         return category
+
+    async def _products(self) -> Any:
+        """The PRODUCTS category, or None when unset or unreadable."""
+        cid = products_category_id()
+        if cid is None:
+            return None
+        try:
+            return await self._category(cid, "PRODUCTS")
+        except Exception:
+            logger.warning("PRODUCTS category %s unreadable", cid, exc_info=True)
+            return None
+
+    async def unpark(self, working_dir: str) -> bool:
+        """Move *working_dir*'s channel from PARKED back under PROJECTS; False when off,
+        not parked, or the move failed (the words still go to the chat)."""
+        if parked_category_id() is None or not enabled() or not working_dir:
+            return False
+        if not _eligible(working_dir):
+            return False
+        slug = folder_slug(_home_dir(working_dir))
+        async with self._locks.setdefault(slug, asyncio.Lock()):
+            category = await self._category()
+            return category is not None and await self._move_back(category, slug) is not None
+
+    async def _move_back(self, category: Any, slug: str) -> Any:
+        """The folder's channel, moved from PARKED into *category*; None when it isn't
+        parked (or PARKED is unset or unreadable, or Discord refused the move)."""
+        parked_id = parked_category_id()
+        if parked_id is None:
+            return None
+        try:
+            parked = await self._category(parked_id, "PARKED")
+        except Exception:
+            logger.warning("PARKED category %s unreadable", parked_id, exc_info=True)
+            return None
+        channels = list(getattr(parked, "text_channels", []))
+        for tagged in (False, True):
+            for channel in channels:
+                if not _names_slug(str(channel.name), slug, tagged=tagged):
+                    continue
+                try:
+                    await channel.edit(category=category, reason=f"Back from PARKED: {slug}")
+                except Exception:
+                    logger.warning("could not move %s back from PARKED", slug, exc_info=True)
+                    return None
+                logger.info("Moved project channel %s back from PARKED", channel.name)
+                self._remember(int(channel.id))
+                return channel
+        return None
 
     async def _find_or_create(self, working_dir: str) -> Any:
         category = await self._category()
@@ -296,12 +377,19 @@ class ProjectChannels:
         lock = self._locks.setdefault(slug, asyncio.Lock())
         async with lock:
             channels = list(getattr(category, "text_channels", []))
+            products = await self._products()
+            if products is not None:  # a product's channel lives there, never a second one
+                channels = list(getattr(products, "text_channels", [])) + channels
             for tagged in (False, True):
                 for channel in channels:
                     if _names_slug(str(channel.name), slug, tagged=tagged):
                         self._remember(int(channel.id))
                         await self._rename(channel, slug, tags.get(slug))
                         return channel
+            moved = await self._move_back(category, slug)
+            if moved is not None:  # parked: the same channel comes back, never a second
+                await self._rename(moved, slug, tags.get(slug))
+                return moved
             created = await category.create_text_channel(
                 channel_name(working_dir, tags=tags), reason=f"Project channel for {slug}"
             )
@@ -323,7 +411,11 @@ class ProjectChannels:
         if category is None:
             return []
         done: list[tuple[str, str]] = []
-        for channel in list(getattr(category, "text_channels", [])):
+        products = await self._products()
+        everything = list(getattr(category, "text_channels", []))
+        if products is not None:
+            everything += list(getattr(products, "text_channels", []))
+        for channel in everything:
             bare = _bare(str(channel.name))
             slug = bare if bare in tags else _untagged(bare)
             if slug not in tags:
@@ -367,3 +459,18 @@ async def existing_channel_id(cog: Any, working_dir: str) -> int | None:
         return None
     channel_id = getattr(found, "id", None)
     return channel_id if isinstance(channel_id, int) else None
+
+
+async def unpark(cog: Any, working_dir: str) -> bool:
+    """Before Ultraplan's words reach *working_dir*'s chat: its channel back from PARKED
+    under PROJECTS (via the chat cog's manager). Never raises; False when nothing moved."""
+    manager = getattr(cog, "project_channels", None)
+    if parked_category_id() is None or not isinstance(manager, ProjectChannels):
+        return False
+    try:
+        return await manager.unpark(working_dir)
+    except Exception:
+        logger.warning(
+            "project channel for %s not moved back from PARKED", working_dir, exc_info=True
+        )
+        return False

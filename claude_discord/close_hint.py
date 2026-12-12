@@ -22,8 +22,11 @@ from __future__ import annotations
 
 _TEMPLATE = """\
 ## Closing this session
-When the person asks you to close, end, or wrap up this session, do it yourself \
-as your last action — do not tell them to run a command:
+Close it yourself as your last action — never tell them to run a command — when \
+the person asks you to close, end, or wrap up, or when this chat was for one job \
+(a question, one fix, a gift) and it is done: first hand what it learned to the \
+project's planning (Deck cards, its plan file, or the session that started it), \
+then send your done message and close. If they may still reply, leave it open.
 ```bash
 curl -s -X POST "$CCDB_API_URL/api/threads/{thread_id}/close" \\
   -H "Authorization: Bearer $CCDB_API_SECRET" -H "Content-Type: application/json" \\
@@ -32,8 +35,8 @@ curl -s -X POST "$CCDB_API_URL/api/threads/{thread_id}/close" \\
 JSON
 ```
 It answers `pending` mid-turn and finishes when the turn ends: your wrap-up is \
-kept and the thread archived. Nothing is deleted; it stays resumable. Only when \
-they ask — the endpoint refuses a close without their authority.
+kept and the thread archived. Nothing is deleted; it stays resumable. The actor \
+above carries their authority; the endpoint refuses a close without it.
 
 To close another session they name ("close the X session"): `GET \
 $CCDB_API_URL/api/sessions?limit=100` (same Authorization header), match X \
@@ -42,8 +45,11 @@ against each `thread_name`, `voice_label` (spoken tag) and \
 it is unclear, say which and ask. Close each with `POST \
 $CCDB_API_URL/api/threads/<id>/close` and `{{"actor": "{actor_id}", "wrap_up": \
 "closed from thread {thread_id} at their request"}}`, then say in one line what \
-closed. Finished-looking sessions you notice: offer to close them in one line; \
-never close one unasked."""
+closed. Other finished-looking sessions you notice: offer to close them in one line.
+
+## Replies
+No "on it" or "still working" posts: speak when something is ready, stuck, or a \
+big job passes 30 minutes. Use plain words; file:line and ids go only in notes."""
 
 
 def build_close_hint(*, thread_id: int, actor_id: int | str) -> str:

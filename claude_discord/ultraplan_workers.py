@@ -19,6 +19,11 @@ no longer opens a visible project thread. Instead:
   puts a red urgent card, pings, and waits until :meth:`WorkerPool.yes` wakes it
   with exactly the text he approved. A vague yes with two waiting is read back,
   one line each, and approves nothing;
+- with ``CCDB_ULTRAPLAN_SPOKEN_YES=on`` (The owner, 7 Dec 2026: Chris's email took four
+  yeses) their spoken yes to a project the sorter picked goes to :meth:`WorkerPool.yes`
+  scoped to that project ("For Castor, yes", "Yes pls"); two waiting there are read
+  back in one line and their next words ("the first one", "both", a name) pick; every
+  email waiting on them is posted whole in Ultraplan;
 - a running worker quiet for 30 minutes is restarted once from its notes; if it
   is still quiet, Ultraplan gets one line.
 
@@ -42,12 +47,19 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import folder_labels
 from .ultraplan_resume import JobLedger, Resumed
 
 logger = logging.getLogger(__name__)
 
 ENV = "CCDB_ULTRAPLAN_WORKERS"
 ENV_DIR = "CCDB_ULTRAPLAN_WORKERS_DIR"
+#: Their spoken yes reaches the waiting email; the whole email is shown in Ultraplan.
+SPOKEN_YES_ENV = "CCDB_ULTRAPLAN_SPOKEN_YES"
+#: A read-back of waiting emails is answered by their words within this long.
+READ_BACK_SECONDS = 15 * 60
+#: Discord's limit is 2000; a little room for safety.
+CHUNK = 1900
 #: Where a worker keeps the project's notes and the bot saves full reports.
 NOTES_DIR = ".planning/ultraplan"
 REPORTS_DIR = f"{NOTES_DIR}/reports"
@@ -113,11 +125,68 @@ _NO_WORDS = frozenset(
 _GENERIC = (
     _PLAIN_WORDS | _YES_WORDS | _NO_WORDS | _QUESTION_WORDS | _CONDITION_WORDS | _GENERIC_EXTRA
 )
+#: A yes holding one of these is about the email, not some other question.
+_EMAIL_WORDS = frozenset({"send", "email", "emails", "mail"})
+#: Spoken filler a yes said to one project may also hold ("Yes pls").
+_SPOKEN_FILLER = frozenset({"pls", "plz", "please"})
+#: Words before a project's name when he speaks to it ("For Castor, yes").
+_ADDRESS_LEAD = frozenset({"for", "hey", "hi", "to", "so", "oh", "um", "uh", "well"})
+#: After a read-back, these pick the shown email by its place in the line.
+_ORDINALS = {
+    "first": 0,
+    "1st": 0,
+    "second": 1,
+    "2nd": 1,
+    "third": 2,
+    "3rd": 2,
+    "fourth": 3,
+    "4th": 3,
+    "last": -1,
+}
+#: Their spoken yes must start with one of these words or pairs (The owner, 8 Dec 2026:
+#: "Thanks, that's all" and "ok that's everything" sent two emails); "ok" alone is not one.
+_SPOKEN_YES_START = frozenset({"yes", "yeah", "yep", "yup", "sure"})
+_SPOKEN_YES_PAIRS = frozenset(
+    {("ok", "send"), ("okay", "send"), ("send", "it"), ("go", "ahead"), ("do", "it")}
+)
+#: Right after a read-back, a reply that is exactly one of these (and nothing else) picks.
+_PICK_PHRASES = frozenset(
+    {"both", "all", "all of them", "send both", "send all"}
+    | set(_ORDINALS)
+    | {f"the {place} one" for place in _ORDINALS}
+)
 
 
 def enabled(env: Mapping[str, str] | None = None) -> bool:
     values = os.environ if env is None else env
     return values.get(ENV, "").strip().lower() in _ON
+
+
+def spoken_yes_enabled(env: Mapping[str, str] | None = None) -> bool:
+    values = os.environ if env is None else env
+    return values.get(SPOKEN_YES_ENV, "").strip().lower() in _ON
+
+
+def _starts_yes(tokens: list[str]) -> bool:
+    """Does their spoken reply start with a yes ("yes", "yeah", "go ahead", "send it")?"""
+    return bool(tokens) and (
+        tokens[0] in _SPOKEN_YES_START or tuple(tokens[:2]) in _SPOKEN_YES_PAIRS
+    )
+
+
+def chunks(text: str, size: int = CHUNK) -> list[str]:
+    """Split ``text`` into Discord-sized messages, at line ends where possible."""
+    out: list[str] = []
+    rest = text.strip()
+    while len(rest) > size:
+        cut = rest.rfind("\n", 0, size)
+        if cut <= 0:
+            cut = size
+        out.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n")
+    if rest:
+        out.append(rest)
+    return out
 
 
 def state_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -211,6 +280,11 @@ exactly that text; any change needs a new yes.
 {{"worker": "<your $DISCORD_THREAD_ID>", "kind": "yes", "title": "Send this email to <who>?", \
 "to": "<who it goes to>", "subject": "<its subject, with any amount>", "what": "<the exact email>"}}
 The owner picks among waiting yeses by "to" and "subject" (and the title), never by the email's body.
+The owner says yes out loud in Ultraplan: their spoken yes is the yes. Never tell them to tap, click \
+or press anything (no "tap Yes on the card"); ask them to say yes. Never write "tap for the \
+whole text" (or "full text"): the bot shows them the whole email in Ultraplan itself.
+Never show a sample or example password, not even as an illustration: only the 🔒 button \
+or Chrome's suggested one.
 The answer gives a "draft_id": keep it with that draft. When woken with their yes, send only the \
 draft whose id it names, and first POST {{"worker", "draft_id", "to", "subject", "what"}} to \
 "$CCDB_API_URL/api/ultraplan/verify"; send only if it answers "ok": true, else send nothing.
@@ -274,6 +348,9 @@ class Worker:
     #: the owner said stop: its turn was stopped with the work kept; nothing resumes or starts
     #: it (new words wait in ``pending``) until he says go on.
     paused: bool = False
+    #: When it last put an "I did this, is it right?" card up (a bare yes after it is
+    #: about that question, not an older email).
+    guessed_at: float | None = None
 
 
 @dataclass
@@ -352,6 +429,11 @@ class WorkerPool:
         self._approved: list[dict[str, Any]] = []
         #: The last reply about yeses was read back: a bare name now answers it.
         self._read_back = False
+        #: The last read-back of one project's emails, for their next words ("the first
+        #: one"): ``{"folder", "drafts": [draft ids in the order shown], "at"}``.
+        self._shown: dict[str, Any] | None = None
+        #: Sorter pieces already answered as a yes (a retried post never repeats one).
+        self._yes_pieces: list[str] = []
         #: The bot is shutting down: turns ending now are cut off, not finished.
         self._stopping = False
         #: the owner said stop everything: new workers start held until go on (saved).
@@ -847,11 +929,20 @@ class WorkerPool:
                 "body": f"{worker.project}: I made my best guess and carried on."
                 + (f"\n{what.strip()}" if what.strip() else ""),
                 "level": "yours",
+                # The Deck refuses a level without its reason (7 Dec 2026).
+                "levelReason": "Your project's call: I guessed so the work could go on.",
                 "options": _letters(choices),
                 "rec": {"option": "A", "why": "That's the guess I went with."},
                 "status": "open",
             }
             card_id = self._add_card(worker.folder, card, GUESS_TOPIC)
+            async with self._lock:
+                worker.guessed_at = self.clock()
+                if self._shown is not None and self._shown.get("folder") == worker.folder:
+                    # A newer question there: "both" or "Bob" now answers it, not the
+                    # emails read back before it.
+                    self._shown = None
+                self._save()
             return {"kind": kind, "card_id": card_id, "project": worker.project}
         to = " ".join(to.split())
         subject = " ".join(subject.split())
@@ -865,6 +956,9 @@ class WorkerPool:
             "levelReason": "Client, publishing or money: only your yes.",
             "urgent": True,
             "options": _letters(["Yes, exactly this", "No, don't", "Change it first (say how)"]),
+            # The Deck refuses a new card without a pick (7 Dec 2026: the Chris email
+            # card never showed). Nothing happens until he answers it themselves.
+            "rec": {"option": "A", "why": "Checked and ready; it goes only when you say yes."},
             "status": "open",
         }
         card_id = self._add_card(worker.folder, card, YES_TOPIC)
@@ -881,11 +975,29 @@ class WorkerPool:
                 to=to,
                 subject=subject,
             )
+            # A new yes for the same email (same chat, recipient and subject) replaces
+            # the old one, so their plain "yes" points at one thing (7 Dec 2026: three
+            # waiting requests for Chris's email made every "yes" approve nothing).
+            if to or subject:
+                self._yeses = [
+                    y
+                    for y in self._yeses
+                    if not (y.sid == sid and y.to == to and y.subject == subject)
+                ]
             # This request's own entry: another worker may add one before we return.
             self._yeses.append(entry)
             self._save()
         ping = "" if self.owner_id is None else f" <@{self.owner_id}>"
         await self.post(f"🔴 {worker.project} needs your yes: {label}{ping}", [])
+        if spoken_yes_enabled():
+            # He sees the whole email where he talks, never a "tap for the whole text".
+            whole = (
+                f"✉️ The whole email, word for word:\nTo: {to or '(not given)'}\n"
+                f"Subject: {subject or '(not given)'}\n\n{what.strip()}\n\n"
+                "Say yes to send it, or say what to change."
+            )
+            for part in chunks(whole):
+                await self.post(part, [])
         return {
             "kind": kind,
             "card_id": card_id,
@@ -916,7 +1028,136 @@ class WorkerPool:
         """Every kept report record (project, folder, short, at), oldest first."""
         return [dict(r) for r in self._reports]
 
-    async def yes(self, text: str, *, card_id: str | None = None) -> dict[str, Any]:
+    # -- their spoken yes (CCDB_ULTRAPLAN_SPOKEN_YES) ------------------------------------
+
+    def _address(self, folder: str) -> set[str]:
+        """The words that name *folder*'s project when he speaks to it: its folder and
+        project name and its crew word ("Castor"). Never a yes, no or question word."""
+        words = _words(os.path.basename(folder))
+        worker = self._workers.get(folder)
+        if worker is not None:
+            words |= _words(worker.project)
+        crew = folder_labels.seeded().get(os.path.basename(folder).lower())
+        if crew:
+            words.add(crew)
+        return words - (_YES_WORDS | _NO_WORDS | _QUESTION_WORDS | _CONDITION_WORDS)
+
+    def _spoken_name(self, folder: str) -> str:
+        """The project as he reads it: crew name plus plain project name
+        ("Castor (Acme email system)"), never a folder name."""
+        worker = self._workers.get(folder)
+        name = worker.project if worker is not None else os.path.basename(folder)
+        plain = " ".join(re.split(r"[-_\s]+", name)).strip() or name
+        plain = plain[:1].upper() + plain[1:]
+        crew = folder_labels.seeded().get(os.path.basename(folder).lower())
+        return f"{crew.capitalize()} ({plain})" if crew else plain
+
+    def _heard(self, text: str, scope: str | None) -> list[str]:
+        """Their words, without the project's leading address ("For Castor, yes" ->
+        "yes") when the yes was said to one project."""
+        tokens = _WORD.findall(text.lower())
+        if scope is None:
+            return tokens
+        address = self._address(scope)
+        n = 0
+        while n < len(tokens) and tokens[n] in address | _ADDRESS_LEAD:
+            n += 1
+        return tokens[n:] if any(t in address for t in tokens[:n]) else tokens
+
+    def _shown_now(self, scope: str | None = None) -> dict[str, Any] | None:
+        """The read-back their words may still answer (spoken yes on, shown lately)."""
+        shown = self._shown
+        if shown is None or not spoken_yes_enabled():
+            return None
+        if self.clock() - float(shown.get("at") or 0) > READ_BACK_SECONDS:
+            return None
+        if scope is not None and shown.get("folder") != scope:
+            return None
+        return shown
+
+    def spoken_yes(self, folder: str, text: str) -> bool:
+        """Is *text*, which the sorter sent to *folder*, a plain yes to an email waiting
+        there? It must start with a yes word once the project's name is left off, and
+        hold no question, "no", condition or word that is not that project's."""
+        scope = os.path.normpath(folder)
+        waiting = [y for y in self._yeses if y.folder == scope]
+        tokens = self._heard(text, scope)
+        if not waiting or not _starts_yes(tokens) or "?" in text:
+            return False
+        said = set(tokens)
+        if said & (_NO_WORDS | _CONDITION_WORDS | _QUESTION_WORDS):
+            return False
+        address = self._address(scope)
+        names: set[str] = set()
+        for y in waiting:
+            names |= _ids(y)
+        names -= address
+        if said - (set(_GENERIC) | _SPOKEN_FILLER | address | names):
+            return False
+        # A bare yes ("Yes pls") is about the email only while it is the newest thing
+        # asked there; after a newer "is it right?" card it answers that question.
+        worker = self._workers.get(scope)
+        guessed = worker.guessed_at if worker is not None else None
+        bare = not said & (_EMAIL_WORDS | names)
+        return not (bare and guessed is not None and guessed > max(y.at for y in waiting))
+
+    def _exact_pick(self, text: str, scope: str) -> bool:
+        """Is the whole reply exactly a pick and nothing else: "both", "all", "the first
+        one", or a name or subject word only one of *scope*'s waiting emails has ("Bob",
+        "the one to Bob")?"""
+        said = " ".join(_WORD.findall(text.lower()))
+        if said in _PICK_PHRASES:
+            return True
+        name = said.removeprefix("the one to ")
+        if not name or " " in name or name in _GENERIC:
+            return False
+        address = self._address(scope)
+        return sum(1 for y in self._yeses if y.folder == scope and name in _ids(y) - address) == 1
+
+    def _spoken_approval(self, text: str, scope: str, shown: dict[str, Any] | None) -> bool:
+        """An approval he spoke needs a reply that starts with a yes word, or (right after
+        a read-back) one that is exactly a pick. No filler: "Thanks, that's all" is not one."""
+        return _starts_yes(self._heard(text, scope)) or (
+            shown is not None and self._exact_pick(text, scope)
+        )
+
+    def read_back_folder(self, text: str) -> str | None:
+        """The project whose read-back *text* answers ("the first one", "both", a
+        name in it), else ``None``. Only soon after it was shown, and only a reply that
+        is exactly a pick, or starts with a yes and holds only words that pick (no
+        question, "no", or anything else)."""
+        shown = self._shown_now()
+        if shown is None:
+            return None
+        scope = str(shown["folder"])
+        if not self._spoken_approval(text, scope, shown):
+            return None
+        address = self._address(scope)
+        said = set(self._heard(text, scope))
+        names: set[str] = set()
+        for y in self._yeses:
+            if y.folder == scope:
+                names |= _ids(y)
+        names -= address
+        if "?" in text or not said & (set(_ORDINALS) | _ALL_WORDS | names):
+            return None
+        if said & (_NO_WORDS | _QUESTION_WORDS | (_CONDITION_WORDS - set(_ORDINALS))):
+            return None
+        known = set(_GENERIC) | _SPOKEN_FILLER | set(_ORDINALS) | address | names
+        return None if said - known else scope
+
+    def took_yes(self, piece: str) -> bool:
+        """Was this sorter piece answered as a yes already?"""
+        return piece in self._yes_pieces
+
+    async def yes(
+        self,
+        text: str,
+        *,
+        card_id: str | None = None,
+        folder: str | None = None,
+        piece: str | None = None,
+    ) -> dict[str, Any]:
         """The owner said yes: approve exactly what he meant, or read back what waits.
 
         A vague yes never sends anything: generic words ("it", "this", "send it",
@@ -925,21 +1166,43 @@ class WorkerPool:
         otherwise each is read back in one line and nobody is woken. Questions,
         changes, conditions, "no"/"wait" and any word that is not part of what it
         approves ("Charlie", "$500") approve nothing.
+
+        ``folder``: their spoken yes the sorter sent to that project; only its emails
+        count and its leading name ("For Castor, yes") is left off. After such a
+        read-back "the first one" or "both" picks the emails shown, unless one of them
+        changed since (then it is read back again). ``piece``: the sorter piece, kept so
+        a retried post never answers twice.
         """
         async with self._lock:
-            waiting = list(self._yeses)
+            if piece is not None and piece in self._yes_pieces:
+                return {"status": "already"}
+            if piece is not None:
+                self._yes_pieces = [*self._yes_pieces, piece][-MAX_ACCEPTED:]
+                self._save()
+            scope = os.path.normpath(folder) if folder else None
+            waiting = [y for y in self._yeses if scope is None or y.folder == scope]
             if not waiting:
                 return {"status": "none"}
-            tokens = _WORD.findall(text.lower())
+            tokens = self._heard(text, scope)
             said = set(tokens)
+            shown = self._shown_now(scope)
+            ordinals = [t for t in dict.fromkeys(tokens) if t in _ORDINALS] if shown else []
+            # An ordinal answering a read-back is a pick, not a condition ("first").
+            picks = set(ordinals)
+            extra = (_SPOKEN_FILLER | self._address(scope)) if scope is not None else set()
             asked = "?" in text or (bool(tokens) and tokens[0] in _QUESTION_WORDS)
-            refused = bool(said & (_NO_WORDS | _CONDITION_WORDS | _QUESTION_WORDS))
-            agreed = bool(tokens) and tokens[0] in _YES_WORDS
+            refused = bool((said - picks) & (_NO_WORDS | _CONDITION_WORDS | _QUESTION_WORDS))
+            if scope is None:
+                agreed = bool(tokens) and tokens[0] in _YES_WORDS
+            else:
+                # Spoken (The owner, 8 Dec 2026): a yes word first, or exactly a pick below.
+                agreed = _starts_yes(tokens)
+            spoken_ok = scope is None or self._spoken_approval(text, scope, shown)
             ids = {id(y): _ids(y) for y in waiting}
             # The words must pick out one definite set: naming words narrow the
             # waiting items to those that have them all; then the count must fit:
             # "both" = exactly two, "all" = every one picked, no count word = one.
-            naming = said - _GENERIC
+            naming = said - _GENERIC - extra - picks
             picked = [y for y in waiting if naming <= ids[id(y)]] if naming else list(waiting)
             if said & _BOTH_WORDS:
                 fits = len(picked) == 2
@@ -952,17 +1215,36 @@ class WorkerPool:
                 chosen = [y for y in waiting if y.card_id == card_id]
             elif fits and not (said & _BOTH_WORDS and said & (_ALL_WORDS - _BOTH_WORDS)):
                 chosen = picked
+            # A shown email that changed since the read-back: read back again.
+            current = {y.draft_id for y in waiting}
+            changed = shown is not None and any(d not in current for d in shown.get("drafts", []))
+            if ordinals and not card_id:
+                chosen = [] if changed else _by_place(shown, ordinals, waiting)
+                agreed = bool(chosen)
             # After a read-back, "both", "all" or a name that picks a set is the answer.
             agreed = agreed or (
-                self._read_back and bool(chosen) and bool(naming or said & _ALL_WORDS)
+                (self._read_back or shown is not None)
+                and bool(chosen)
+                and bool(naming or said & _ALL_WORDS)
             )
-            known = set(_GENERIC)
+            known = set(_GENERIC) | extra | picks
             for picked in chosen:
                 known |= ids[id(picked)]
-            if asked or refused or not agreed or said - known:
+            if asked or refused or not agreed or said - known or changed or not spoken_ok:
                 chosen = []
-            if not chosen:
+            if not chosen and scope is not None:
+                # One line (The owner, q1189 A), their next words pick: kept for them.
                 self._read_back = True
+                self._shown = {
+                    "folder": scope,
+                    "drafts": [y.draft_id for y in waiting],
+                    "at": self.clock(),
+                }
+                self._save()
+                readback = _one_line(waiting, self._spoken_name(scope))
+            elif not chosen:
+                self._read_back = True
+                self._shown = None
                 shown = waiting
                 lines = [
                     f"{len(shown)} things wait for your yes:"
@@ -980,6 +1262,7 @@ class WorkerPool:
             else:
                 readback = ""
                 self._read_back = False
+                self._shown = None
                 for picked in chosen:
                     self._yeses.remove(picked)
                     still = any(y.folder == picked.folder for y in self._yeses)
@@ -1121,6 +1404,8 @@ class WorkerPool:
             "reports": self._reports,
             "approved": self._approved,
             "hold_new": self._hold_new,
+            "shown": self._shown,
+            "yes_pieces": self._yes_pieces,
         }
         try:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1143,6 +1428,9 @@ class WorkerPool:
             self._reports = [r for r in data.get("reports", []) if isinstance(r, dict)]
             self._approved = [a for a in data.get("approved", []) if isinstance(a, dict)]
             self._hold_new = data.get("hold_new") is True
+            shown = data.get("shown")
+            self._shown = shown if isinstance(shown, dict) else None
+            self._yes_pieces = [p for p in data.get("yes_pieces", []) if isinstance(p, str)]
         except TypeError:
             logger.warning("Ultraplan workers: %s is unreadable, starting empty", self._file)
             self._workers.clear()
@@ -1177,6 +1465,34 @@ def _label(waiting: _Yes) -> str:
     """``Send this email? (to Bob) (Quote $400)``: the title with who and what."""
     extra = (f"to {waiting.to}" if waiting.to else "", waiting.subject)
     return waiting.title + "".join(f" ({part})" for part in extra if part)
+
+
+def _one_line(waiting: list[_Yes], project: str) -> str:
+    """One project's waiting emails read back in one line, numbered in the order a
+    following "the first one" picks them."""
+    if len(waiting) == 1:
+        label = _label(waiting[0])
+        return f"{project} waits for your yes on one email: {label}. Say 'yes' to send it."
+    places = ("first", "second", "third", "fourth")
+    shown = " · ".join(f"{n}) {_label(y)}" for n, y in enumerate(waiting, 1))
+    names = ", ".join(f"'the {places[n]} one'" for n in range(min(len(waiting), len(places))))
+    count = "'both'" if len(waiting) == 2 else "'all'"
+    return (
+        f"{project} has {len(waiting)} emails waiting for your yes: {shown}. "
+        f"Say {names}, {count} or a name."
+    )
+
+
+def _by_place(shown: dict[str, Any] | None, ordinals: list[str], waiting: list[_Yes]) -> list[_Yes]:
+    """The one shown email their ordinal names ("the first one"); two ordinals ("the
+    second one first") are unclear and pick nothing."""
+    drafts = list((shown or {}).get("drafts") or [])
+    if len(ordinals) != 1 or not drafts:
+        return []
+    n = _ORDINALS[ordinals[0]]
+    if not -len(drafts) <= n < len(drafts):
+        return []
+    return [y for y in waiting if y.draft_id == drafts[n]][:1]
 
 
 def _ids(waiting: _Yes) -> set[str]:

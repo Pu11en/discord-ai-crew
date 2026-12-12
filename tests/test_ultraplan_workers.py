@@ -107,6 +107,11 @@ class FakeDeck:
         self.added: list[tuple[str, list[dict[str, Any]], str]] = []
 
     def add_cards(self, folder, cards, *, topic, extra=None) -> list[str]:
+        # Like the real Deck: a new card without a rec is refused (7 Dec 2026, the
+        # Chris yes card never reached Casey because of exactly this).
+        for card in cards:
+            if not isinstance(card.get("rec"), dict):
+                raise RuntimeError("grill: patch rejected (state.json unchanged): needs rec")
         self.added.append((folder, cards, topic))
         return [f"q{900 + len(self.added)}{n}" for n in range(len(cards))]
 
@@ -1150,3 +1155,39 @@ async def test_concurrent_asks_each_get_their_own_draft_id(tmp_path: Path, proje
     assert alice["draft_id"] == draft_id("Alice", "Order 18", body)
     await workers.yes("yes the one to Bob")
     assert workers.verify(bob_sid, bob["draft_id"], to="Bob", subject="Order 17", what=body)
+
+
+class TestYesReplacesTheSameEmail:
+    async def test_a_new_version_of_the_same_email_replaces_the_old_yes(
+        self, pool, projects
+    ) -> None:
+        workers, sessions, posts, _, deck = pool
+        await workers.feed(projects["acme-email"], "Acme email", "Write Chris.")
+        sid = sessions.started[0]["sid"]
+        await sessions.finish(sid)
+        for what in ("Hi Chris, v1.", "Hi Chris, v2 with video.", "Hi Chris, v2 with video."):
+            await workers.ask(
+                sid,
+                kind="yes",
+                title="Send this to Chris?",
+                what=what,
+                to="chris@example.com",
+                subject="Re: audit",
+            )
+        result = await workers.yes("yes")
+        assert result["status"] == "approved"
+        assert [a["title"] for a in result["approved"]] == ["Send this to Chris?"]
+
+    async def test_two_different_emails_still_both_wait(self, pool, projects) -> None:
+        workers, sessions, posts, _, deck = pool
+        await workers.feed(projects["acme-email"], "Acme email", "Write two.")
+        sid = sessions.started[0]["sid"]
+        await sessions.finish(sid)
+        await workers.ask(
+            sid, kind="yes", title="To Bob?", what="Hi Bob.", to="bob@x.com", subject="A"
+        )
+        await workers.ask(
+            sid, kind="yes", title="To Ann?", what="Hi Ann.", to="ann@x.com", subject="B"
+        )
+        result = await workers.yes("yes")
+        assert result.get("status") != "approved"

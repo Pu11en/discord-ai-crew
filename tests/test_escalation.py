@@ -9,7 +9,6 @@ from __future__ import annotations
 import pytest
 
 from claude_code_core.escalation import (
-    CONSULT_DISALLOWED_TOOLS,
     ConsultChannel,
     Escalation,
     IsolationError,
@@ -65,10 +64,18 @@ class TestIsolationContract:
         args = [a for a in ConsultChannel().build_args("hi") if a != "--"]
         assert any("separator" in p for p in verify_isolation(args, tmp_path))
 
-    def test_a_tool_left_enabled_is_caught(self, tmp_path):
-        args = [a for a in ConsultChannel().build_args("hi") if a != "Bash"]
-        problems = verify_isolation(args, tmp_path)
-        assert any("Bash" in p for p in problems)
+    @pytest.mark.parametrize(
+        "flag", ["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"]
+    )
+    def test_a_tool_selection_override_is_caught(self, tmp_path, flag):
+        args = ConsultChannel().build_args("hi")
+        args[args.index("--") : args.index("--")] = [flag, "Bash"]
+        assert any(flag in p for p in verify_isolation(args, tmp_path))
+
+    def test_a_non_empty_tool_list_is_caught(self, tmp_path):
+        args = ConsultChannel().build_args("hi")
+        args[args.index("--tools") + 1] = "Bash"
+        assert any("--tools" in p for p in verify_isolation(args, tmp_path))
 
     def test_a_non_empty_working_directory_is_caught(self, tmp_path):
         (tmp_path / "CLAUDE.md").write_text("customer notes", encoding="utf-8")
@@ -80,13 +87,21 @@ class TestIsolationContract:
         problems = verify_isolation(ConsultChannel().build_args("hi"), tmp_path / "absent")
         assert any("does not exist" in p for p in problems)
 
-    def test_every_known_tool_is_disallowed(self):
+    def test_tools_are_chosen_by_one_empty_allow_list_only(self):
+        """A hand-kept list of tool names goes stale as the CLI updates."""
         args = ConsultChannel().build_args("hi")
-        listed = args[args.index("--disallowedTools") + 1 : args.index("--")]
-        assert set(listed) == set(CONSULT_DISALLOWED_TOOLS)
-        # The ones that can reach the filesystem or the network matter most.
-        for tool in ("Bash", "Read", "WebFetch", "Task"):
-            assert tool in listed
+        options = args[: args.index("--")]
+        assert options.count("--tools") == 1
+        assert args[args.index("--tools") + 1] == ""
+        for flag in (
+            "--allowedTools",
+            "--allowed-tools",
+            "--disallowedTools",
+            "--disallowed-tools",
+        ):
+            assert flag not in options
+        for tool in ("Bash", "Read", "Write", "Edit", "WebFetch", "Task", "SlashCommand"):
+            assert tool not in options
 
     def test_prompt_is_the_last_argument(self):
         args = ConsultChannel().build_args("the question")

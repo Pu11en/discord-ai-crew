@@ -29,6 +29,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .backend_settings import NO_EFFORT
+
 logger = logging.getLogger(__name__)
 
 #: Made-up ids are 15 digits: never a Discord snowflake, still a positive int.
@@ -59,6 +61,9 @@ class _Session:
     working_dir: str
     folder: str
     session_id: str | None = None
+    #: Thinking level for every turn ("" = the CLI's own default); saved, so a
+    #: session picked up again after a restart keeps it.
+    effort: str = ""
     closed: bool = False
     queue: list[str] = field(default_factory=list)
     #: Every prompt handed to the CLI (a turn's prompt, words steered into it) that has
@@ -123,6 +128,7 @@ class HeadlessSessions:
         model: str,
         sid: int | None = None,
         piece: str | None = None,
+        effort: str = "",
     ) -> int:
         """Start a session. With ``sid`` (from :meth:`new_id`) a start retried after a
         crash finds the session it already made and only hands ``piece`` over once."""
@@ -132,10 +138,10 @@ class HeadlessSessions:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         if sid is None:
             sid = self.new_id()
-        session = _Session(sid, title, backend, model, working_dir, folder)
+        session = _Session(sid, title, backend, model, working_dir, folder, effort=effort)
         # Built now, so a runner that can't be made fails the start (the part stops)
         # instead of leaving a session that never reports.
-        runner = self.make_runner(backend, model, sid, working_dir)
+        runner = self._runner_for(session)
         self._sessions[sid] = session
         stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
         self._write(session, f"# {title}\n\nStarted {stamp} in {working_dir} ({backend}, {model}).")
@@ -317,9 +323,7 @@ class HeadlessSessions:
         mine = len(session.unanswered) - 1 if session.unanswered[-1:] == [prompt] else None
         try:
             if runner is None:
-                runner = self.make_runner(
-                    session.backend, session.model, session.id, session.working_dir
-                )
+                runner = self._runner_for(session)
             self._runners[session.id] = runner
             result = _Outcome()
             async for event in runner.run(prompt, session_id=session.session_id):
@@ -358,6 +362,14 @@ class HeadlessSessions:
                     session.queue[:0] = taken_back
             # Normal end or a cut-off turn: save what is left (a kill never gets here).
             self._save(session)
+
+    def _runner_for(self, session: _Session) -> Any:
+        """A fresh runner for ``session``, at the session's own thinking level."""
+        runner = self.make_runner(session.backend, session.model, session.id, session.working_dir)
+        if session.effort and hasattr(runner, "effort"):
+            # NO_EFFORT: no flag at all, even when the factory carries an env effort.
+            runner.effort = None if session.effort == NO_EFFORT else session.effort
+        return runner
 
     def _save(self, session: _Session) -> None:
         data = asdict(session)

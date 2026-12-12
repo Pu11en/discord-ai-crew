@@ -1258,3 +1258,13 @@ test("serve --open: no opener (headless) or a failing one leaves one stderr note
     assert.equal(JSON.parse(await s.out.nth(2)).seq, 1, `${why}: stdout untouched`);
   }
 });
+
+// ---- answered for you (q466 C): their usual pick, made for them, gets a tag on the Deck ----
+test("patch: answered_for_you is an optional true/false mark on a question", () => {
+  const session = seeded({ questions: [qn("q1", 1), qn("q2", 1)] });
+  applied(session, { questions: [{ id: "q1", status: "answered", answer: { kind: "accept" }, answered_for_you: true }] });
+  const st = stateOf(session);
+  assert.equal(st.questions[0].answered_for_you, true, "the mark stays in state");
+  assert.ok(!("answered_for_you" in st.questions[1]), "a card without it gets none");
+  for (const v of ["yes", 1, {}, []]) rejected(session, { questions: [{ id: "q2", answered_for_you: v }] }, /q2\.answered_for_you must be true or false/);
+});

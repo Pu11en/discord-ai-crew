@@ -61,7 +61,11 @@ try {
   save();
   await page.waitForFunction(() => document.querySelector(".item.selected .id")?.textContent === "Q2");
   assert.equal(await page.locator(".mark.pending, .pending-line, #staged-list .sent").count(), 0, "the completed send clears without a visual redraw");
+  // The answered card folds into the Done row (ce85ee7); opening it shows its tick.
+  assert.equal((await page.locator(".round.done-row").textContent()).trim(), "▸ Done (1)");
+  await page.locator(".round.done-row").click();
   assert.equal(await page.locator(".item .mark.answered svg").count(), 1);
+  await page.locator('.item[data-q="q2"]').click();
   await page.locator(".opt.rec").click();
   assert.equal(await page.locator("#send").isEnabled(), true, "the new round can be answered immediately");
   assert.equal(await page.frameLocator("#visual-frame").locator("#content").getAttribute("data-retained"), "yes", "a new round must not reload the visual");

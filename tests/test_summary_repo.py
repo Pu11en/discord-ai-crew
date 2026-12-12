@@ -107,3 +107,29 @@ async def test_prune_keeps_most_recent(repo: ThreadSummaryRepository) -> None:
     # Oldest (0, 1) pruned; newest (2,3,4) survive.
     assert await repo.get("teams:thread:0") is None
     assert await repo.get("teams:thread:4") is not None
+
+
+@pytest.mark.asyncio
+async def test_prune_drops_the_oldest_even_when_the_clock_steps_back(
+    repo: ThreadSummaryRepository,
+) -> None:
+    """The system clock can be stepped back (time sync on a busy machine) between writes.
+
+    The first summary's stamp is then later than the next ones'; it must still be the one
+    pruned, not kept as "newest" (a full-suite run kept it on 7 Dec 2026).
+    """
+    import aiosqlite
+
+    repo.MAX_STORED_SUMMARIES = 3
+    await repo.upsert("teams:thread:0", summary="s0", marker="0")
+    async with aiosqlite.connect(repo.db_path) as db:
+        await db.execute(
+            "UPDATE thread_summaries SET updated_at = datetime(updated_at, '+5 seconds')"
+        )
+        await db.commit()
+    for i in range(1, 5):
+        await repo.upsert(f"teams:thread:{i}", summary=f"s{i}", marker=str(i))
+    assert await repo.count() == 3
+    assert await repo.get("teams:thread:0") is None
+    assert await repo.get("teams:thread:1") is None
+    assert await repo.get("teams:thread:4") is not None

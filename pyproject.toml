@@ -37,7 +37,9 @@ transcribe = ["faster-whisper>=1.2.1", "av>=11,<20"]  # av 19 dropped an open() 
 # The Teams frontend needs an inbound HTTPS listener and asymmetric JWT
 # verification. Discord deployments never call either, so they are not made to
 # carry them.
-teams = ["aiohttp>=3.14.3", "pyjwt[crypto]>=2.13.0,<3.0", "defusedxml>=0.7,<1.0"]
+teams = ["aiohttp>=3.14.3", "pyjwt[crypto]>=2.15.1,<3.0", "defusedxml>=0.7,<1.0", "cryptography>=51.0.0,<52.0"]
+# Videos over Discord's 10 MB limit go up as unlisted YouTube links (CCDB_YOUTUBE_LINKS=on).
+youtube = ["google-api-python-client>=2.150,<3.0", "google-auth>=2.30,<3.0"]
 
 [project.scripts]
 ccdb = "claude_discord.cli:main"
@@ -54,7 +56,8 @@ dev = [
     "aiohttp>=3.14.3",
     "pyright>=1.1.411",
     "pillow>=12.3.0",
-    "pyjwt[crypto]>=2.13.0,<3.0",
+    "pyjwt[crypto]>=2.15.1,<3.0",
+    "cryptography>=51.0.0,<52.0",
     "defusedxml>=0.7,<1.0",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.6",

@@ -11,7 +11,8 @@ a hurry always eventually is:
 
 1. ``--setting-sources ""`` — no CLAUDE.md, skills or memory.
 2. An **empty** temporary directory as cwd — nothing local to read.
-3. Every tool disallowed — no shell to escape the directory with.
+3. ``--tools ""`` — one empty allow list and nothing else, so a tool a later
+   CLI release adds is off too; no shell to escape the directory with.
 4. ``--`` before the prompt — without it the variadic tool list eats the
    prompt and the CLI dies with "Input must be provided...".
 
@@ -43,7 +44,6 @@ __all__ = [
     "ConsultOutcome",
     "Escalation",
     "IsolationError",
-    "CONSULT_DISALLOWED_TOOLS",
     "verify_isolation",
 ]
 
@@ -52,23 +52,14 @@ class IsolationError(RuntimeError):
     """Raised when a consult would run without its isolation intact."""
 
 
-# Every tool the CLI ships. A consult is text-in, text-out; anything that can
-# touch the filesystem or the network defeats the point of the empty cwd.
-CONSULT_DISALLOWED_TOOLS: tuple[str, ...] = (
-    "Bash",
-    "BashOutput",
-    "Edit",
-    "Glob",
-    "Grep",
-    "KillShell",
-    "NotebookEdit",
-    "Read",
-    "SlashCommand",
-    "Task",
-    "TodoWrite",
-    "WebFetch",
-    "WebSearch",
-    "Write",
+# Flags that must never sit beside ``--tools ""``: an allow override widens the
+# empty list, and a deny list brings back hand-kept tool names that go stale as
+# the CLI adds, renames and drops tools.
+_FORBIDDEN_TOOL_FLAGS: tuple[str, ...] = (
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
 )
 
 # Secrets and control-plane handles that have no business in a consult.
@@ -115,16 +106,10 @@ def verify_isolation(args: list[str], cwd: str | Path) -> list[str]:
     if "--" not in args:
         problems.append("-- separator is missing (the tool list would swallow the prompt)")
 
-    if "--disallowedTools" in args:
-        # Without the separator the tool list runs to the end of argv; report
-        # every finding rather than crashing on the first broken assumption.
-        separator = args.index("--") if "--" in args else len(args)
-        listed = set(args[args.index("--disallowedTools") + 1 : separator])
-        missing = [tool for tool in CONSULT_DISALLOWED_TOOLS if tool not in listed]
-        if missing:
-            problems.append(f"tools not disallowed: {', '.join(missing)}")
-    else:
-        problems.append("--disallowedTools is missing")
+    options = args[: args.index("--")] if "--" in args else args
+    for flag in _FORBIDDEN_TOOL_FLAGS:
+        if flag in options:
+            problems.append(f'{flag} is present (only --tools "" may choose tools)')
 
     path = Path(cwd)
     if not path.is_dir():
@@ -167,20 +152,16 @@ class ConsultChannel:
             self.model,
             "--setting-sources",
             "",
-            # Allow list, not deny list. The deny list below is kept as a
-            # second layer, but it cannot be the primary one: measured
-            # 2026-08-17 it still left ToolSearch (the entry point to every
-            # MCP tool), Skill and Workflow, and extending it by hand then
-            # left CronCreate, RemoteTrigger and DesignSync. Every new tool
-            # in the CLI would be allowed by default.
+            # One empty allow list, and only that. A deny list missed
+            # ToolSearch, Skill and Workflow (measured 2026-08-17), and as a
+            # second layer it goes stale the other way: names the CLI has
+            # dropped make it warn "matches no known tool" on every consult.
             "--tools",
             "",
             # Without this the consult inherits the operator's configured MCP
             # servers — Gmail, Calendar, cloud APIs — none of which belong in
             # a one-question, text-in-text-out escalation.
             "--strict-mcp-config",
-            "--disallowedTools",
-            *CONSULT_DISALLOWED_TOOLS,
             "--",
             prompt,
         ]

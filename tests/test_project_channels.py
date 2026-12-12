@@ -400,3 +400,57 @@ class TestCategoryBoundary:
         cog._allowed_user_ids = {42}
         await ClaudeChatCog.on_message(cog, message)  # type: ignore[arg-type]
         cog._handle_thread_reply.assert_awaited_once()
+
+
+PRODUCTS = 901
+
+
+class _TwoCategoryBot:
+    def __init__(self, projects: _Category, products: _Category) -> None:
+        self.projects, self.products = projects, products
+
+    def get_channel(self, cid: int) -> Any:
+        return {CATEGORY: self.projects, PRODUCTS: self.products}.get(cid)
+
+
+class TestProducts:
+    """Casey, 9 Dec: a PRODUCTS group between DISCORD BOT and PROJECTS; its channels are
+    project channels: answered, found (never a second one made under PROJECTS)."""
+
+    @pytest.fixture
+    def products_on(self, on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("CCDB_PRODUCTS_CATEGORY_ID", str(PRODUCTS))
+
+    def _products(self, names: list[str]) -> _Category:
+        cat = _Category(names)
+        cat.id = PRODUCTS
+        for ch in cat.text_channels:
+            ch.category_id = PRODUCTS
+        return cat
+
+    async def test_a_product_channel_is_found_not_made_again(self, products_on: None) -> None:
+        projects = _Category([])
+        products = self._products(["📂-blockcraft-character-design"])
+        chans = pc.ProjectChannels(_TwoCategoryBot(projects, products))
+        got = await chans.channel_for(FALLBACK, "/home/user/projects/blockcraft-character-design")
+        assert got is products.text_channels[0]
+        assert projects.created == []
+        assert await chans.existing("/home/user/projects/blockcraft-character-design") is got
+
+    def test_product_channels_count_as_project_channels(self, products_on: None) -> None:
+        chan = SimpleNamespace(id=7, name="x", category_id=PRODUCTS)
+        assert pc.in_projects_category(chan)
+        assert pc.project_category_ids() == {CATEGORY, PRODUCTS}
+
+    def test_without_the_setting_products_is_not_a_project_group(self, on: None) -> None:
+        chan = SimpleNamespace(id=7, name="x", category_id=PRODUCTS)
+        assert not pc.in_projects_category(chan)
+
+    def test_the_category_boundary_lets_products_in(
+        self, products_on: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_discord.category_scope import category_allowed
+
+        monkeypatch.setenv("CCDB_ALLOWED_CATEGORY_IDS", "123")
+        assert category_allowed(SimpleNamespace(category_id=PRODUCTS))
+        assert not category_allowed(SimpleNamespace(category_id=555))

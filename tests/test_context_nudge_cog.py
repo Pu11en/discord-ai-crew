@@ -238,3 +238,28 @@ class TestHandoffIsClean:
             await nudger._check(_thread())
 
         chat.close_session.assert_not_awaited()
+
+
+class TestCompactInPlace:
+    async def test_a_listed_folder_is_never_asked_or_split(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Casey, 9 Dec: one chat that compacts itself, no part 2, no questions."""
+        monkeypatch.setenv("CCDB_COMPACT_IN_PLACE_DIRS", f"/elsewhere, {tmp_path}/")
+        monkeypatch.setenv("CCDB_AUTO_HANDOFF_PERCENT", "60")
+        chat = _chat(tmp_path, used=950)
+        nudger = ContextNudger(chat)
+        with _answer("yes") as surface_cls:
+            await nudger._check(_thread())
+        surface_cls.assert_not_called()
+        chat.spawn_session.assert_not_called()
+
+    async def test_other_folders_still_get_asked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_COMPACT_IN_PLACE_DIRS", "/elsewhere")
+        monkeypatch.delenv("CCDB_AUTO_HANDOFF_PERCENT", raising=False)
+        nudger = ContextNudger(_chat(tmp_path))
+        with _answer("no") as surface_cls:
+            await nudger._check(_thread())
+        assert surface_cls.call_count == 1

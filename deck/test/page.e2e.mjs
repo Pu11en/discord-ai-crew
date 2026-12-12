@@ -54,6 +54,12 @@ page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
 page.on("pageerror", (e) => errors.push(String(e)));
 const results = [];
 const check = (name, ok, extra = "") => { results.push({ name, ok, extra }); if (!ok) console.log("FAIL", name, extra); };
+// Answered and deferred cards sit in the folded Done row: open it first when the card is not listed.
+const pick = async (id) => {
+  const it = page.locator(`.item[data-q="${id}"]`);
+  if (!(await it.count()) && await page.locator(".round.done-row[aria-expanded=false]").count()) await page.locator(".round.done-row").click();
+  await it.click();
+};
 const evidence = process.env.GRILL_EVIDENCE_DIR;
 if (evidence) mkdirSync(evidence, { recursive: true });
 const capture = async (name) => { if (evidence) await page.screenshot({ path: join(evidence, name), fullPage: true }); };
@@ -78,7 +84,10 @@ try {
   // An old session (no axes, no levels, no ratings) renders as it always did.
   check("old session: no level pill, no rating chips, no sidebar level words, no Levels button", await page.locator(".imp").count() === 0
     && await page.locator(".chips").count() === 0 && await page.locator(".sword").count() === 0 && await page.locator("#levels-toggle").count() === 1 && await page.locator("#levels-toggle").isHidden());
-  check("old session: the sidebar keeps the question order", JSON.stringify(await page.locator("nav .item .id").allTextContents()) === '["Q1","Q2","Q3","Q4"]');
+  // Answered and deferred cards fold into one Done row (ce85ee7, 659e92e); open cards come first, newest round on top.
+  check("old session: the sidebar keeps the question order", JSON.stringify(await page.locator("nav .item .id").allTextContents()) === '["Q3","Q4"]', JSON.stringify(await page.locator("nav .item .id").allTextContents()));
+  await page.locator(".round.done-row").click();
+  check("old session: Done opens with the settled cards", JSON.stringify(await page.locator("nav .item .id").allTextContents()) === '["Q3","Q4","Q1","Q2"]', JSON.stringify(await page.locator("nav .item .id").allTextContents()));
   check("old session: the recommended option still says Recommended", (await page.locator(".opt.rec .tag").textContent()) === "Recommended" && (await page.locator(".why b").textContent()) === "Why B.");
   await capture("levels-legacy.png");
   await page.locator('.item[data-q="q1"]').click();
@@ -136,10 +145,11 @@ try {
   check("theme: second click forces dark over a light OS", (await cycle()) === 200 && (await mode()) === "dark" && await isDark());
   await page.reload();
   await page.locator(".item").first().waitFor();
-  check("theme: the choice survives a reload, set before the script runs", (await mode()) === "dark" && await isDark() && (await (await fetch(url)).text()).includes('<html lang="en" data-theme="dark">'));
+  { const m = await mode(), d = await isDark(), h = (await (await fetch(url)).text()).match(/<html[^>]*>/)?.[0];
+    check("theme: the choice survives a reload, set before the script runs", m === "dark" && d && /^<html lang="en" data-theme="dark"[ >]/.test(h || ""), JSON.stringify({ m, d, h })); }
   await capture("theme-dark.png");
   check("theme: third click returns to system", (await cycle()) === 200 && (await mode()) === "system" && !(await isDark()));
-  await page.locator(".item", { hasText: "Q1" }).click();
+  await pick("q1");
   check("durable is not shown on the card (it stays in state for the doc)", !(await page.locator(".crumb").textContent()).includes("durable"), await page.locator(".crumb").textContent());
   cr = await readable([".opt.chosen .check path", "stroke"], [".opt.chosen .check circle", "fill"], 3);
   check("theme: the tick on a chosen option stands out from its circle in both themes", cr.ok, cr.extra);
@@ -227,7 +237,7 @@ try {
   // Discussion scroll, first on a panel that cannot scroll at all: nothing there is "at the
   // bottom", so long content arriving is read from its first line. The pros and cons table is
   // the sharp case, because it renders above the thread rather than after it.
-  await page.locator(".item", { hasText: "Q1" }).click();
+  await pick("q1");
   const msgs = page.locator("aside .msgs");
   const scrollPos = () => msgs.evaluate((el) => ({ top: el.scrollTop, room: el.scrollHeight - el.clientHeight }));
   const beforeTable = await scrollPos();
@@ -264,7 +274,7 @@ try {
   s0.questions[0].thread = s0.questions[0].thread.concat(Array.from({ length: 22 }, (_, i) =>
     ({ who: i % 2 ? "agent" : "user", text: `Back and forth ${i + 1}. Long enough to take a couple of lines in the panel.`, at: now })));
   writeState(s0);
-  await page.locator(".item", { hasText: "Q1" }).click();
+  await pick("q1");
   await page.waitForFunction(() => document.querySelectorAll("aside .msgs .msg").length === 24, null, { timeout: 5000 });
   check("a long thread overflows the discussion panel", (await scrollPos()).room > 200);
   await msgs.evaluate((el) => (el.scrollTop = el.scrollHeight));
@@ -281,7 +291,7 @@ try {
   pos = await scrollPos();
   check("a reply landing mid-thread keeps the place you were reading", Math.abs(pos.top - 120) <= 2, JSON.stringify(pos));
   await page.locator(".item", { hasText: "Q3" }).click();
-  await page.locator(".item", { hasText: "Q1" }).click();
+  await pick("q1");
   check("another question's thread starts at the top, not where the last one sat", (await scrollPos()).top === 0);
   await page.locator(".item", { hasText: "Q4" }).click();
 
@@ -347,7 +357,9 @@ try {
   writeState(s);
   await page.waitForFunction(() => !document.getElementById("staged-list").textContent.includes("Sent #3"), null, { timeout: 5000 });
   check("first draw in the background: questions view stays, header keeps Visualizing…, no iframe request for v0", await page.locator("body.visualize").count() === 0 && await page.locator("#visualize").isDisabled() && (await page.locator("#visualize").textContent()).includes("Visualizing…") && !((await page.locator("#visual-frame").getAttribute("src")) || "").includes("v=0"));
-  await page.locator(".item", { hasText: "Q3" }).click(); await page.locator("#clear-staged").click(); // drop the option staged on q3 while send #2 was pending
+  // The option staged on q3 while send #2 was pending drops by itself once q3 is answered (ce85ee7).
+  await pick("q3");
+  check("a card answered on the server drops the browser's old staged answer", await page.locator("#clear-staged").count() === 0 && await page.locator(".item.selected .mark.staged").count() === 0);
   await page.locator(".item", { hasText: "Q4" }).click();
   await page.locator("#thread-in").fill("Meanwhile, a question"); await page.locator("#stage-thread").click();
   check("send is enabled while the draw runs", await page.locator("#send").isEnabled() && (await page.locator("#send").textContent()) === "Send 1 to Agent");
@@ -413,7 +425,8 @@ try {
   await page.waitForFunction(() => (document.getElementById("visual-frame").getAttribute("src") || "").includes("v=2"), null, { timeout: 5000 });
   check("iframe reloads on a version bump; the thread shows both messages; Regenerate is plain again", (await page.locator("#visual-strip").textContent()).includes("v2: narrower list") && await page.locator("aside .msg").count() === 2 && await page.locator("aside .msg.pending").count() === 0 && await page.locator("#regen").count() === 1 && !(await page.locator("#regen").getAttribute("title")));
   await page.locator("#visualize").click();
-  check("toggling back restores the list and card", await page.locator("body.visualize").count() === 0 && await page.locator("nav .item").count() > 0 && await page.locator(".card").count() === 1 && (await page.locator("#visualize").textContent()).includes("Visual · v2"));
+  // Every card is settled here, so the Deck shows its all-answered line instead of picking one (ce8edaf).
+  check("toggling back restores the list and card", await page.locator("body.visualize").count() === 0 && await page.locator("nav .item").count() > 0 && (await page.locator("main .empty").textContent()) === "All cards answered." && (await page.locator("#visualize").textContent()).includes("Visual · v2"));
 
   // every question settled → Finish flashes; finish fires at once with whatever is staged
   await page.waitForFunction(() => document.getElementById("finish").classList.contains("ready"), null, { timeout: 5000 });
@@ -611,7 +624,7 @@ try {
   await page.locator('.item[data-q="q9"]').waitFor();
   check("levels: default selection follows the current round order", await page.locator(".item.selected").getAttribute("data-q") === "q9");
   check("levels: within a round, Decide carefully and Your call first, then Check (and unlevelled), then Skim; earlier rounds keep their order",
-    JSON.stringify(await page.locator("nav .item .id").allTextContents()) === '["Q1","Q2","Q3","Q4","Q9","Q10","Q8","Q11","Q12","Q7"]', JSON.stringify(await page.locator("nav .item .id").allTextContents()));
+    JSON.stringify(await page.locator("nav .item .id").allTextContents()) === '["Q9","Q10","Q8","Q11","Q12","Q7","Q3","Q4","Q1","Q2"]', JSON.stringify(await page.locator("nav .item .id").allTextContents()));
   check("levels: the sidebar names only Decide carefully and Your call rows", JSON.stringify(await page.locator("nav .sword").allTextContents()) === '["Decide carefully","Your call"]'
     && await page.locator('.item[data-q="q9"] .sword.lvc-careful').count() === 1 && await page.locator('.item[data-q="q10"] .sword.lvc-yours').count() === 1
     && await page.locator('.item[data-q="q8"] .sword, .item[data-q="q7"] .sword, .item[data-q="q11"] .sword').count() === 0);

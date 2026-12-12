@@ -252,6 +252,11 @@ _RESUME_STREAM_DISCONNECT_PATTERN = re.compile(
     r"websocket closed by server before response\.completed",
     re.IGNORECASE,
 )
+# After turn.completed the answer is whole; what is left on stdout is the CLI
+# winding down. A CLI that never closes stdout must not hold the chat until the
+# turn timeout and then report "Timed out" for a turn that already answered, so
+# with CCDB_CODEX_DRAIN_BOUND on the wait is bounded and the process ended.
+POST_COMPLETION_DRAIN_SECONDS = 3.0
 _RECOVERY_MESSAGE_LIMIT = 12
 _RECOVERY_MESSAGE_CHARS = 4_000
 _RECOVERY_TRANSCRIPT_CHARS = 24_000
@@ -355,6 +360,11 @@ def _build_resume_recovery_prompt(prompt: str, session_id: str, env: dict[str, s
         f"Previous text transcript:\n{context}\n\n"
         f"Current user message:\n{prompt}"
     )
+
+
+def _drain_bound_on() -> bool:
+    value = os.environ.get("CCDB_CODEX_DRAIN_BOUND", "")
+    return value.strip().lower() in {"1", "true", "on", "yes"}
 
 
 class CodexRunner:
@@ -677,10 +687,23 @@ class CodexRunner:
         # terminal event has no usage of its own, its token counts) go onto
         # turn.completed, which is the event the processor persists.
         last_token_count: StreamEvent | None = None
+        bounded = _drain_bound_on()
+        answered = False
         while True:
-            line = await asyncio.wait_for(
-                self._process.stdout.readline(), timeout=self.timeout_seconds or None
+            read_timeout = (
+                POST_COMPLETION_DRAIN_SECONDS if answered else (self.timeout_seconds or None)
             )
+            try:
+                line = await asyncio.wait_for(self._process.stdout.readline(), timeout=read_timeout)
+            except TimeoutError:
+                if not answered:
+                    raise
+                # The answer is already out; _cleanup() ends the stuck CLI.
+                logger.warning(
+                    "Codex CLI kept stdout open %.0fs after turn.completed; ending it",
+                    POST_COMPLETION_DRAIN_SECONDS,
+                )
+                return
             if not line:
                 break
             decoded = line.decode("utf-8", errors="replace")
@@ -692,6 +715,8 @@ class CodexRunner:
                 if event.is_complete and last_token_count is not None:
                     _fold_token_count(event, last_token_count)
                 yield event
+                if bounded and event.is_complete:
+                    answered = True
                 # ``turn.completed`` can arrive before the CLI process exits.
                 # Keep draining stdout so ``wait()`` below observes the natural
                 # exit and Codex releases its thread-store writer before a
@@ -704,7 +729,16 @@ class CodexRunner:
                     yield completion
 
         if self._process.returncode is None:
-            await asyncio.wait_for(self._process.wait(), timeout=10)
+            try:
+                await asyncio.wait_for(
+                    self._process.wait(),
+                    timeout=POST_COMPLETION_DRAIN_SECONDS if answered else 10,
+                )
+            except TimeoutError:
+                if not answered:
+                    raise
+                logger.warning("Codex CLI did not exit after turn.completed; ending it")
+                return
 
         if self._process.returncode is not None and self._process.returncode > 0:
             if self._interrupt_requested:

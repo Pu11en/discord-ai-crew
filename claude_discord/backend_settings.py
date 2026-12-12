@@ -42,6 +42,9 @@ MODEL_GLOBAL_PREFIX = "model.global."  # + backend
 MODEL_THREAD_PREFIX = "model.thread."  # + thread_id + "." + backend
 EFFORT_GLOBAL_PREFIX = "effort.global."  # + backend
 EFFORT_THREAD_PREFIX = "effort.thread."  # + thread_id + "." + backend
+#: A stored effort meaning "no effort flag at all": the CLI's own default, even when a
+#: global or env effort is set (Ultrabuild merge sessions).
+NO_EFFORT = "none"
 
 # Codex status footer toggle (2-layer: global default + per-thread override).
 #   "auto" — show the Codex status line only when it can actually be fetched

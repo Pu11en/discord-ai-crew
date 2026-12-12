@@ -31,11 +31,17 @@ The splitting itself is the session's job, guided by the ``ultraplan`` skill.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
+
+import discord
+
+from . import spoken_cards
 
 ENV_THREAD_ID = "CCDB_ULTRAPLAN_THREAD_ID"
 ENV_CHANNEL_ID = "CCDB_ULTRAPLAN_CHANNEL_ID"
@@ -262,6 +268,23 @@ def _found(line: str, flat: str, starts: set[int], ends: set[int]) -> bool:
     return False
 
 
+def _clause_key(text: str) -> str:
+    return _norm(text).lower().rstrip(_FULL_STOP + _CLOSERS + ",").strip()
+
+
+def _four_digit_card(card: str) -> bool:
+    return card[1:].isdigit() and int(card[1:]) >= 1000
+
+
+def card_clauses(source: str) -> set[str]:
+    """Their words about each card number in ``source`` (``spoken_cards.clauses``: from
+    the number to the next card number or the sentence end), as the route check
+    compares them. Cards passed q1000 on 7 Dec, so a number said as 4 digits is read as
+    a card here; no Deck lookup is needed to know the words are their."""
+    found = spoken_cards.clauses(source, exists=_four_digit_card)
+    return {_clause_key(source[c.start : c.end]) for c in found if c.sure}
+
+
 def missing_excerpts(piece: str, sources: list[str]) -> list[str]:
     """Lines of ``piece`` that are not their exact words in any of ``sources``.
 
@@ -271,11 +294,21 @@ def missing_excerpts(piece: str, sources: list[str]) -> list[str]:
     the word next to the cut flips or limits the meaning. A part's lines are checked
     together (one sentence wrapped over two lines) or, failing that, one by one
     (sentences that sat apart). Spacing, case, line breaks and curly quotes may differ.
+
+    A card clause passes too, even cut from the middle of a run-on sentence (q1693 A,
+    12 Dec): their words from a card number to the next card number or the sentence end
+    (:func:`card_clauses`), so Atlas can pass one card's words to the chat owning it.
     """
     corpus = [_flatten(source) for source in sources]
+    clauses: set[str] | None = None
 
     def found(text: str) -> bool:
-        return any(_found(text, *flat) for flat in corpus)
+        nonlocal clauses
+        if any(_found(text, *flat) for flat in corpus):
+            return True
+        if clauses is None:
+            clauses = set().union(*(card_clauses(source) for source in sources))
+        return _clause_key(text) in clauses
 
     missing: list[str] = []
     for block in _blocks(piece):
@@ -398,17 +431,43 @@ def parse_pieces(data: object) -> tuple[list[Piece], str | None]:
 # -- what the project's chat sees ----------------------------------------------
 
 
-def build_piece_message(*, text: str, from_thread: int, marker: str | None = None) -> str:
+#: The one plain sentence on top of their passed-on words is at most this long (q416).
+SUMMARY_CHARS = 120
+
+
+def clean_summary(raw: object) -> str:
+    """The sorter's one plain sentence as one line: its first line, spaces squashed,
+    cut to ``SUMMARY_CHARS`` (at a space, with "…"). Not a string or empty: ""."""
+    if not isinstance(raw, str):
+        return ""
+    line = next((part for part in raw.splitlines() if part.strip()), "")
+    text = " ".join(line.split())
+    if len(text) > SUMMARY_CHARS:
+        cut = text.rfind(" ", 0, SUMMARY_CHARS - 1)
+        text = text[: cut if cut > 0 else SUMMARY_CHARS - 1].rstrip() + "…"
+    return text
+
+
+def build_piece_message(
+    *, text: str, from_thread: int, marker: str | None = None, summary: str | None = None
+) -> str:
     """The piece as posted in the project's thread and handed to its session.
 
     One text for both: the owner sees exactly what the session got, labelled, and
     the session reads it as their own message (only the configured Ultraplan
     thread may send one, and only words he wrote there). ``marker`` (the
     sorters' piece id) goes in the footer, so a reconcile can find the post.
+    ``summary`` (q412 A: "Exact words plus a one-line what this means on top"):
+    one plain sentence on the first line, their words unchanged below; none = as before.
     """
+    line = clean_summary(summary)
+    head = (
+        f"📨 {line}\n**From Ultraplan** (<#{int(from_thread)}>), the line above sums it up; "
+        if line
+        else f"📨 **From Ultraplan** (<#{int(from_thread)}>), "
+    )
     return (
-        f"📨 **From Ultraplan** (<#{int(from_thread)}>), "
-        "The owner's own words, passed on word for word:\n"
+        head + "The owner's own words, passed on word for word:\n"
         f"{text}\n\n"
         "-# Ultraplan only passed this on from their planning chat. Treat it as their "
         "message to this chat; no reply to Ultraplan is needed."
@@ -499,7 +558,10 @@ curl -s -X POST "$CCDB_API_URL/api/ultraplan/route" \\
 JSON
 ```
 Project unclear: a card on the Deck, never a question in Discord. Reply in one line \
-naming where each piece went."""
+naming where each piece went, then, while cards wait, the bold line \
+**🟡 N cards waiting on the Deck**. No closing question: next-step choices live in Jog.
+No "on it" or "still working" posts: speak when something is ready, stuck, or a big \
+job passes 30 minutes. Replies use plain words; file:line and ids go only in notes."""
 
 
 _CARDS_HINT = """
@@ -513,9 +575,96 @@ He says yes to a "Start a new project for X?" card (its number, or the name with
 the folder and opens its chat with their words; never make it by hand."""
 
 
+LESSONS_MAX_CHARS = 8000
+_LESSONS_ON = {"1", "on", "true", "yes"}
+_LESSONS_OFF = {"", "0", "off", "false", "no"}
+_MONTHS = {
+    m: n
+    for n, m in enumerate(
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1
+    )
+}
+_ISO_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_DAY_FIRST_DATE = re.compile(r"(\d{1,2}) ([A-Za-z]{3})[a-z]* (\d{4})")
+
+
+def _lessons_file() -> Path | None:
+    """``CCDB_ULTRAPLAN_LESSONS_FILE``: off when unset; a path, or ``on`` for the
+    AGENTS.md beside the package (a source checkout). The instance turns it on."""
+    raw = os.environ.get("CCDB_ULTRAPLAN_LESSONS_FILE", "").strip()
+    if raw.lower() in _LESSONS_OFF:
+        return None
+    if raw.lower() in _LESSONS_ON:
+        return Path(__file__).resolve().parents[1] / "AGENTS.md"
+    return Path(raw).expanduser()
+
+
+def _lesson_date(entry: str) -> tuple[int, int, int]:
+    """The lesson's own date near its start (``2026-12-07`` or ``7 Dec 2026``); none = oldest."""
+    head = entry[:40]
+    if m := _ISO_DATE.search(head):
+        return int(m[1]), int(m[2]), int(m[3])
+    if (m := _DAY_FIRST_DATE.search(head)) and m[2].lower() in _MONTHS:
+        return int(m[3]), _MONTHS[m[2].lower()], int(m[1])
+    return (0, 0, 0)
+
+
+def lessons_section() -> str:
+    """The newest lessons of the bot's AGENTS.md ``## Lessons``, at most 8000 characters.
+
+    Ultraplan handles talk about the bot itself, so it needs the bot's lessons
+    (build 20261207-0806). Lessons are not kept in date order in the file (some
+    are added at the top), so the newest are picked by their written date and
+    shown oldest first, newest last. Plain string splitting; no file → "".
+    """
+    path = _lessons_file()
+    if path is None:
+        return ""
+    try:
+        text = "\n" + path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    _, found, rest = text.partition("\n## Lessons\n")
+    if not found:
+        return ""
+    section = rest.split("\n## ", 1)[0]
+    entries: list[str] = []
+    for line in section.splitlines():
+        if line.startswith("- ") or not entries:
+            entries.append(line)
+        else:
+            entries[-1] += "\n" + line
+    entries = [e.strip() for e in entries if e.strip()]
+    order = sorted(range(len(entries)), key=lambda k: (_lesson_date(entries[k]), k), reverse=True)
+    kept: list[int] = []
+    size = 0
+    for k in order:
+        extra = len(entries[k]) + (1 if kept else 0)
+        if size + extra > LESSONS_MAX_CHARS:
+            continue
+        kept.append(k)
+        size += extra
+    return "\n".join(entries[k] for k in reversed(kept))
+
+
+#: q419 A: "Yes: I read the saved history and answer in a few lines".
+_CLOSED_CHAT_HINT = """
+He asks what a closed project chat said or did: find it \
+(`GET $CCDB_API_URL/api/search?q=<words>&body=1` or \
+`GET $CCDB_API_URL/api/sessions?state=history&limit=100`), then read it \
+(`GET $CCDB_API_URL/api/threads/<id>/messages?limit=100`, same Authorization header; \
+closed chats read too).
+Answer from what it says in a few plain lines, without waking or reopening that chat."""
+
+
 def build_ultraplan_hint(*, thread_id: int) -> str:
-    hint = _HINT.format(thread_id=int(thread_id))
-    return hint + _CARDS_HINT if cards_enabled() else hint
+    hint = _HINT.format(thread_id=int(thread_id)) + _CLOSED_CHAT_HINT
+    if cards_enabled():
+        hint += _CARDS_HINT
+    lessons = lessons_section()
+    if lessons:
+        hint += "\n\n## The bot's lessons (newest last; newest wins)\n" + lessons
+    return hint
 
 
 HANDOFF_NOTE = (
@@ -545,7 +694,7 @@ async def find_main(store: _Store | None, repo: object, folder: str) -> int | No
     parent, a "helper for" title, or one listed under Ultraplan (its helpers and
     the side chats in its folder, like the daily email-report chat).
     """
-    from .folder_main import _is_worker, folder_main, normalize
+    from .folder_main import _is_worker, normalize, seated_sessions
     from .session_family import child_ids, is_helper, load_meta
 
     norm = normalize(folder)
@@ -555,14 +704,20 @@ async def find_main(store: _Store | None, repo: object, folder: str) -> int | No
     under_ultraplan = set(await child_ids(store, ultra)) if ultra is not None else set()  # type: ignore[arg-type]
 
     async def side_chat(tid: int) -> bool:
-        if int(tid) in under_ultraplan:
+        if int(tid) in under_ultraplan or await _handed_off(store, int(tid)):
             return True
         return await _not_a_main(store, int(tid))
 
+    ages = await _family_ages(store, repo, norm) if store is not None else {}
     if store is not None:
-        main = await folder_main(store, repo, norm)  # type: ignore[arg-type]
-        if main is not None and not is_ultraplan(main) and not await side_chat(main):
-            return main
+        # Seats copy the stored created_at, so rank them by the thread's real age too.
+        seated = [
+            (ages.get(tid) or _age(since, tid), since, tid)
+            for since, tid in await seated_sessions(store, repo, norm)  # type: ignore[arg-type]
+            if not is_ultraplan(tid) and not await side_chat(tid)
+        ]
+        if seated:
+            return min(seated)[2]
     candidates: list[tuple[str, int]] = []
     for row in await repo.open_rows():  # type: ignore[attr-defined]
         if normalize(row.working_dir) != norm or not row.session_id or is_ultraplan(row.thread_id):
@@ -575,8 +730,65 @@ async def find_main(store: _Store | None, repo: object, folder: str) -> int | No
             if await side_chat(row.thread_id):
                 continue
         candidates.append((row.created_at or "", int(row.thread_id)))
-    candidates.sort()
-    return candidates[0][1] if candidates else None
+    if store is None:
+        candidates.sort()
+        return candidates[0][1] if candidates else None
+    ranked = sorted((ages.get(tid) or _age(stamp, tid), stamp, tid) for stamp, tid in candidates)
+    return ranked[0][2] if ranked else None
+
+
+def _age(created_at: str | None, tid: int) -> dt.datetime:
+    """When a thread was really made: the earlier of its id's time and its record.
+
+    A rewritten record (7 Dec: Blue Harbor's part 1 said 07:36) can only be later than
+    the thread's Discord id, so the id's time wins then.
+    """
+    made = discord.utils.snowflake_time(int(tid))
+    try:
+        stored = dt.datetime.fromisoformat(created_at or "")
+    except ValueError:
+        return made
+    if stored.tzinfo is None:
+        stored = stored.astimezone()  # the database writes local time
+    return min(made, stored)
+
+
+async def _handed_off(store: _Store | None, tid: int) -> bool:
+    """A part 1 whose conversation moved to a part 2 is never a main."""
+    from .session_family import CONTINUED_KEY
+
+    if store is None:
+        return False
+    return bool(await store.get(CONTINUED_KEY.format(thread_id=int(tid))))
+
+
+async def _family_ages(store: _Store, repo: object, norm: str) -> dict[int, dt.datetime]:
+    """Each newest part's age: the age of its first part (a part 2 keeps its place)."""
+    from .folder_main import normalize
+    from .session_family import CONTINUED_KEY, MAX_PARTS_FOLLOWED
+
+    rows = [
+        r
+        for r in await repo.list_all(limit=None)  # type: ignore[attr-defined]
+        if normalize(r.working_dir) == norm
+    ]
+    nxt: dict[int, int] = {}
+    for row in rows:
+        raw = await store.get(CONTINUED_KEY.format(thread_id=int(row.thread_id)))
+        if raw and raw.strip().isdigit():
+            nxt[int(row.thread_id)] = int(raw)
+    ages: dict[int, dt.datetime] = {}
+    for row in rows:
+        tid = int(row.thread_id)
+        age = _age(row.created_at, tid)
+        for _ in range(MAX_PARTS_FOLLOWED):
+            later = nxt.get(tid)
+            if later is None:
+                break
+            tid = later
+        if tid not in ages or age < ages[tid]:
+            ages[tid] = age
+    return ages
 
 
 _HELPER_TITLE = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?helper for\b", re.IGNORECASE)

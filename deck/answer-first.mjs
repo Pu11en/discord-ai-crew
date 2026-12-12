@@ -8,6 +8,7 @@
 //               "9:30 am"). Soonest first.
 //   2. blocks - holds up running work, a client, money or going live.
 //   3. rest   - everything else, oldest first.
+//   0. first  - above all of these: cards the agent marked "first": N (most important now; 9 Dec).
 // Within a group, question cards come before fact cards (a fact card has one choice or is "Skim").
 //
 // Cards carry no date of their own, so words like "today" or "tonight" are not trusted (a card from
@@ -113,6 +114,9 @@ export function rankCards(cards, now = new Date()) {
     const fact = isFact(q);
     // A meeting more than an hour gone is no longer "soon": its cards fall to the groups below.
     if (day != null && today + day * DAY_MS + (time != null ? time + 60 : 24 * 60) * 60_000 < now.getTime()) day = null;
+    // A card the agent marked "first": N (The owner, 9 Dec: "the answer first cards I want those to be the
+    // ones that are most important") goes above everything, lowest N first.
+    if (Number.isFinite(q.first)) return { ...q, tier: "first", due: q.first, why: q.firstWhy || "Most important right now" };
     if (day != null) {
       const when = `${day === 0 ? "Today" : "Tomorrow"}${time != null ? ", " + fmtTime(time) : ""}`;
       const due = today + day * DAY_MS + (time != null ? time : 24 * 60 - 1) * 60_000;
@@ -122,7 +126,7 @@ export function rankCards(cards, now = new Date()) {
     if (hit) return { ...q, tier: "blocks", why: hit[1] };
     return { ...q, tier: "rest", why: fact ? "Just facts to read, no rush" : "No rush found, waiting longest first" };
   });
-  const TIER = { soon: 0, blocks: 1, rest: 2 };
+  const TIER = { first: -1, soon: 0, blocks: 1, rest: 2 };
   return ranked.sort((a, b) => TIER[a.tier] - TIER[b.tier] || (a.due ?? 0) - (b.due ?? 0)
     || isFact(a) - isFact(b) || idNum(a) - idNum(b) || String(a.project).localeCompare(String(b.project)));
 }

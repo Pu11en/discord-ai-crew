@@ -181,7 +181,7 @@ async def test_a_failed_whole_try_stops_the_build_and_resume_runs_it_again(
     status, out = await final_report(engine, build_id, bridge, "fail")
     assert status == 200
     assert out["build"]["state"] == "stuck" and out["build"]["final"] == "failed"
-    assert sum("whole" in a.lower() for a, _ in bridge.alerts) == 1
+    assert not any("whole" in a.lower() for a, _ in bridge.alerts)  # fixable: no ping
     assert bridge.messages[-1][0] == PLANNING
     assert "the page shows no bookings" in bridge.messages[-1][1]
     status, out = await engine.resume(build_id, {"note": "fixed on the build branch"})

@@ -18,7 +18,7 @@ import logging
 import os
 import sqlite3
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,9 +31,10 @@ from discord.ext import commands
 from claude_code_core.backend import SessionBackend
 from claude_code_core.context_nudge import context_label
 
+from .. import morning_card
 from ..agent_router import parse_agent_routes
 from ..backend_factory import BackendFactory
-from ..backend_settings import BackendSettings, session_is_resumable
+from ..backend_settings import NO_EFFORT, BackendSettings, session_is_resumable
 from ..capacity_recovery import CapacityRestartLoader
 from ..claude.rewind import find_session_jsonl, parse_user_turns
 from ..claude.types import ImageData
@@ -43,7 +44,11 @@ from ..database.ask_repo import PendingAskRepository
 from ..database.capacity_recovery_repo import CapacityPendingTurn, CapacityRecoveryRepository
 from ..database.lounge_repo import LoungeRepository
 from ..database.repository import SessionRecord, SessionRepository
-from ..database.resume_repo import PendingResumeRepository
+from ..database.resume_repo import (
+    InflightTurnRepository,
+    PendingResumeRepository,
+    crash_resume_enabled,
+)
 from ..database.settings_repo import SettingsRepository
 from ..discord_ui.chunker import chunk_message
 from ..discord_ui.edit_budget import forget_budget
@@ -86,6 +91,7 @@ if TYPE_CHECKING:
     from ..bot import ClaudeDiscordBot
     from ..command_surface import CommandSurface
     from ..database.handoff_repo import HandoffRepository
+    from ..database.repository import UsageStatsRepository
     from ..session_lifecycle import SessionLifecycleService
 
 logger = logging.getLogger(__name__)
@@ -108,6 +114,8 @@ async def ultraplan_status_answered(message: discord.Message) -> bool:
     from .. import ultraplan_status
     from ..ultraplan import is_ultraplan
 
+    # CCDB_MORNING_CARD: the day's first Ultraplan message gets the morning card first.
+    await morning_card.greet(message)
     if not ultraplan_status.enabled() or not is_ultraplan(getattr(message.channel, "id", None)):
         return False
     if not ultraplan_status.is_status_question(message.content or ""):
@@ -133,6 +141,7 @@ async def ultraplan_fixed_rules_answered(message: discord.Message) -> bool:
     from .. import ultraplan_rules
     from ..ultraplan import is_ultraplan
 
+    await morning_card.greet(message)  # CCDB_MORNING_CARD: before any fixed-rule answer
     rules = ultraplan_rules.current()
     text = (message.content or "").strip()
     if rules is None or not text:
@@ -246,9 +255,40 @@ def is_control_center(channel: Any) -> bool:
     return root == home
 
 
+def rewind_refusal(record: SessionRecord) -> str | None:
+    """The plain refusal when rewind can't work on this chat, else ``None``.
+
+    Rewind trims Claude's own history file. On any other backend the lookup
+    misses and falls through to the reset, silently wiping the chat; with
+    ``CCDB_REWIND_CLAUDE_ONLY`` on it refuses instead and changes nothing.
+    """
+    if os.environ.get("CCDB_REWIND_CLAUDE_ONLY", "").strip().lower() not in {
+        "1",
+        "true",
+        "on",
+        "yes",
+    }:
+        return None
+    if record.backend in (None, "", "claude"):
+        return None
+    return "⏪ Rewind works only in Claude chats. This chat was left as it is."
+
+
 #: The Ultraplan channel's one-time handoff from its old thread stays small.
 ULTRAPLAN_HANDOFF_MESSAGES = 60
 ULTRAPLAN_HANDOFF_CHARS = 8_000
+
+
+def relay_gone_named() -> bool:
+    """``CCDB_RELAY_GONE_NAMED=on``: a relay to a deleted chat names it (The owner, 7 Dec)."""
+    return os.getenv("CCDB_RELAY_GONE_NAMED", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+def gone_chat_text(name: str | None, thread_id: int) -> str:
+    """``chat "<name>" no longer exists …`` (its id when no name is known), on one line."""
+    label = " ".join(str(name or "").split())
+    which = f'"{label}"' if label else str(int(thread_id))
+    return f"chat {which} no longer exists (deleted in Discord); the message was not delivered"
 
 
 class ClaudeChatCog(commands.Cog):
@@ -282,6 +322,7 @@ class ClaudeChatCog(commands.Cog):
         thread_member_ids: set[int] | None = None,
         thread_member_exclude_category_ids: set[int] | None = None,
         capacity_repo: CapacityRecoveryRepository | None = None,
+        usage_repo: UsageStatsRepository | None = None,
     ) -> None:
         self.bot = bot
         self.repo = repo
@@ -289,6 +330,8 @@ class ClaudeChatCog(commands.Cog):
         # Pending turns that were waiting for model capacity when the bot
         # stopped; resumed once on the first on_ready (None disables it).
         self._capacity_repo = capacity_repo or getattr(bot, "capacity_repo", None)
+        # Claude limits from each run's rate_limit_event (/usage, Jog's Claude line).
+        self._usage_repo = usage_repo
         self._capacity_turns_loaded = False
         # Optional backend factory + settings: when both are present,
         # session spawns consult them to honour per-thread /backend overrides.
@@ -360,8 +403,18 @@ class ClaudeChatCog(commands.Cog):
         self._lounge_repo = lounge_repo or getattr(bot, "lounge_repo", None)
         # Pending resume repo (optional — startup resume disabled when None)
         self._resume_repo = resume_repo or getattr(bot, "resume_repo", None)
+        # Turns running right now, recorded so a crash does not leave chats silent
+        # (CCDB_CRASH_RESUME); kept beside pending_resumes, off when resumes are off.
+        resume_db = getattr(self._resume_repo, "db_path", None)
+        self._inflight: InflightTurnRepository | None = (
+            InflightTurnRepository(resume_db)
+            if crash_resume_enabled() and isinstance(resume_db, str)
+            else None
+        )
+        self._crash_turns_checked = False
         # Settings repo for dynamic model lookup (optional — falls back to runner.model)
         self._settings_repo = settings_repo or getattr(bot, "settings_repo", None)
+        morning_card.use_store(self._settings_repo)  # its per-day key (CCDB_MORNING_CARD)
         self._handoff_repo = handoff_repo or getattr(bot, "handoff_repo", None)
         # When True, rename the thread after creation using a claude -p title suggestion
         self._auto_rename_threads = auto_rename_threads
@@ -1271,7 +1324,9 @@ class ClaudeChatCog(commands.Cog):
         if effective_effort is None and backend == "claude":
             effective_effort = effort_override
         if effective_effort is not None and hasattr(runner, "effort"):
-            runner.effort = effective_effort  # type: ignore[attr-defined]
+            # NO_EFFORT clears an env effort too, so the CLI uses its own default.
+            no_flag = effective_effort == NO_EFFORT
+            runner.effort = None if no_flag else effective_effort  # type: ignore[attr-defined]
 
         if fork_session and hasattr(runner, "fork_session"):
             runner.fork_session = True  # type: ignore[attr-defined]
@@ -1670,6 +1725,11 @@ class ClaudeChatCog(commands.Cog):
             )
             return
 
+        refusal = rewind_refusal(record)
+        if refusal is not None:
+            await interaction.response.send_message(refusal, ephemeral=True)
+            return
+
         view = self.rewind_view(thread_id, record)
         if view is None:
             # No history to rewind through — fall back to a full reset (same as /clear).
@@ -1968,6 +2028,10 @@ class ClaudeChatCog(commands.Cog):
 
         try:
             prompt, images = await self._build_prompt_and_images(message)
+            # CCDB_MORNING_CARD: the day's first Ultraplan message gets the morning card
+            # first; its turn gets the same facts so the reply doesn't repeat them.
+            await morning_card.greet(message)
+            prompt = morning_card.with_morning_card(prompt, morning_card.turn_hint(message.id))
             record = await self.repo.get(channel.id)
             working_dir = getattr(record, "working_dir", None)
             if not isinstance(working_dir, str) or not working_dir:
@@ -2363,18 +2427,28 @@ class ClaudeChatCog(commands.Cog):
         # the channel's default mention behaviour.
         mentions = discord.AllowedMentions.none() if display_text else None
         chunks = chunk_message(shown) or [shown]
-        if nonce is not None:
-            if len(chunks) != 1:
-                raise ValueError("a message with a nonce must fit one Discord message")
-            seed_message = await thread.send(
-                shown, allowed_mentions=mentions or discord.AllowedMentions.none(), nonce=nonce
-            )
-        else:
-            seed_message = await self._send_relay_chunk(thread, chunks[0], mentions)
-        message_ids = [str(seed_message.id)]
-        for chunk in chunks[1:]:
-            seed_message = await self._send_relay_chunk(thread, chunk, mentions)
-            message_ids.append(str(seed_message.id))
+        if nonce is not None and len(chunks) != 1:
+            raise ValueError("a message with a nonce must fit one Discord message")
+        try:
+            if nonce is not None:
+                seed_message = await thread.send(
+                    shown, allowed_mentions=mentions or discord.AllowedMentions.none(), nonce=nonce
+                )
+            else:
+                seed_message = await self._send_relay_chunk(thread, chunks[0], mentions)
+            message_ids = [str(seed_message.id)]
+            for chunk in chunks[1:]:
+                seed_message = await self._send_relay_chunk(thread, chunk, mentions)
+                message_ids.append(str(seed_message.id))
+        except discord.NotFound:
+            # Callers fire this as a background task: nothing awaits it, so an
+            # uncaught NotFound would only be a nameless "Task exception was never
+            # retrieved". With the flag on, say which chat is gone and stop.
+            if not relay_gone_named():
+                raise
+            gone = gone_chat_text(getattr(thread, "name", None), thread.id)
+            logger.warning("Relay into thread %s not delivered: %s", thread.id, gone)
+            return
         if posted_sink is not None:
             await posted_sink(message_ids)
 
@@ -2495,6 +2569,10 @@ class ClaudeChatCog(commands.Cog):
         if self._project_tags_task is None:
             self._project_tags_task = asyncio.create_task(self._add_project_tags())
 
+        # Chats a crash cut off mid-reply join the restart resumes below. First,
+        # before anything this start runs records a turn of its own.
+        await self._queue_crash_resumes()
+
         # Bring the session store in line with Discord first, so nothing below
         # resumes into — or posts into — a thread closed while the bot was away.
         await self._sweep_discord_threads()
@@ -2596,6 +2674,35 @@ class ClaudeChatCog(commands.Cog):
                 )
             except Exception:
                 logger.error("Failed to resume session in thread %d", thread_id, exc_info=True)
+
+    async def _queue_crash_resumes(self) -> None:
+        """Mark turns a killed process never finished for resume (first ``on_ready`` only).
+
+        Each leftover ``inflight_turns`` row becomes a ``pending_resumes`` row, so the
+        startup loop resumes it exactly like a turn saved at a planned restart. A
+        thread a planned restart already marked keeps its own resume.
+        """
+        if self._inflight is None or self._resume_repo is None or self._crash_turns_checked:
+            return
+        self._crash_turns_checked = True
+        try:
+            cut_off = await self._inflight.take_leftovers(running=set(self._active_runners))
+            if not cut_off:
+                return
+            marked = {entry.thread_id for entry in await self._resume_repo.get_pending()}
+            for thread_id in cut_off:
+                if thread_id in marked:
+                    continue
+                record = await self.repo.get(thread_id)
+                await self._resume_repo.mark(
+                    thread_id,
+                    session_id=getattr(record, "session_id", None),
+                    reason="crash",
+                    resume_prompt=build_restart_resume_prompt(),
+                )
+                logger.info("Thread %d was cut off by a crash; resuming it", thread_id)
+        except Exception:
+            logger.exception("Could not queue chats a crash cut off for resume")
 
     async def _reconcile_hidden_helpers(self) -> None:
         """Close hidden helpers a restart cut off and tell their chats (never fails startup)."""
@@ -2941,6 +3048,38 @@ class ClaudeChatCog(commands.Cog):
             except Exception:
                 logger.exception("Previous turn failed in thread %d", thread.id)
 
+    @contextlib.asynccontextmanager
+    async def hold_run_slot(
+        self, thread: discord.Thread | discord.TextChannel, runner: SessionBackend
+    ) -> AsyncIterator[Callable[[], bool]]:
+        """Take the thread's single run slot for a turn no message started (a scheduled job).
+
+        The admission a reply gets in :meth:`_run_claude`: under the thread's lock,
+        wait for the turn in flight, register this runner and task, release the lock;
+        on the way out clear only our own entries and finish a close asked for
+        meanwhile. A reply sent while the job runs waits for it. Yields a check: is
+        a reply already waiting behind this turn (it holds the lock while it waits)?
+        """
+        current_task = asyncio.current_task()
+        lock = self._thread_locks.setdefault(thread.id, asyncio.Lock())
+        async with lock:
+            await self._evict_active_run(thread, interrupt=False, notice="")
+            self._active_runners[thread.id] = runner
+            if current_task is not None:
+                self._active_tasks[thread.id] = current_task
+            if self._inflight is not None:
+                await self._inflight.begin(thread.id)
+        try:
+            yield lock.locked
+        finally:
+            if self._active_runners.get(thread.id) is runner:
+                self._active_runners.pop(thread.id, None)
+                if self._inflight is not None:
+                    await self._inflight.end(thread.id)
+            if self._active_tasks.get(thread.id) is current_task:
+                self._active_tasks.pop(thread.id, None)
+            await self._complete_pending_close(thread.id)
+
     async def _run_claude(
         self,
         user_message: discord.Message,
@@ -3102,6 +3241,8 @@ class ClaudeChatCog(commands.Cog):
             self._active_runners[thread.id] = runner
             if current_task is not None:
                 self._active_tasks[thread.id] = current_task
+            if self._inflight is not None:
+                await self._inflight.begin(thread.id)
 
             # In chat_only mode, skip the "Session running" message and stop button.
             stop_view: StopView | None = None
@@ -3139,6 +3280,7 @@ class ClaudeChatCog(commands.Cog):
                 status=status,
                 registry=self._registry,
                 ask_repo=self._ask_repo,
+                usage_repo=self._usage_repo,
                 lounge_repo=self._lounge_repo if lounge else None,
                 slim_context=not lounge,  # a headless worker turn: a slim briefing
                 file_activity=getattr(self.bot, "file_activity", None),
@@ -3184,6 +3326,8 @@ class ClaudeChatCog(commands.Cog):
             # still holding the old object.
             if self._active_runners.get(thread.id) is runner:
                 self._active_runners.pop(thread.id, None)
+                if self._inflight is not None:
+                    await self._inflight.end(thread.id)
             if self._active_tasks.get(thread.id) is current_task:
                 self._active_tasks.pop(thread.id, None)
             if surface is not None and self._active_surfaces.get(thread.id) is surface:

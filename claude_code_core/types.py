@@ -236,5 +236,9 @@ class StreamEvent:
     context_estimated: bool = False
     error: str | None = None
     rate_limit_info: RateLimitInfo | None = None
+    #: Every limit reading worth saving from a rate_limit_event (each window in
+    #: ``unifiedWindows``, plus the top-level one when it carries its own number);
+    #: None when only ``rate_limit_info`` is known (an event made by hand).
+    rate_limit_windows: tuple[RateLimitInfo, ...] | None = None
     hook_event: HookEvent | None = None
     stop_hook_has_output: bool = False

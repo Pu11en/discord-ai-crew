@@ -16,9 +16,11 @@ from claude_discord.ext.ultrabuild_api import DiscordBuildBridge
 from claude_discord.ultrabuild import (
     Build,
     MergeResult,
+    Part,
     PartState,
     UltrabuildConfig,
     UltrabuildEngine,
+    build_dot,
     parse_build_request,
 )
 from claude_discord.ultrabuild_git import GitOps
@@ -49,7 +51,15 @@ class FakeBridge:
         self.alerts_channel = True
 
     async def start_session(
-        self, *, build: Build, title: str, prompt: str, working_dir: str, backend: str, model: str
+        self,
+        *,
+        build: Build,
+        title: str,
+        prompt: str,
+        working_dir: str,
+        backend: str,
+        model: str,
+        effort: str = "",
     ) -> int:
         self.next_id += 1
         self.sessions.append(
@@ -60,6 +70,7 @@ class FakeBridge:
                 working_dir=working_dir,
                 backend=backend,
                 model=model,
+                effort=effort,
             )
         )
         return self.next_id
@@ -362,12 +373,14 @@ async def test_surprise_stops_only_that_part_and_is_asked_in_chat(
     assert "urgent" in wake[1] and "deck.py" not in wake[1]  # builds ask in chat (5 Dec)
     assert "texts needs your answer" in bridge.alerts[-1][0]
 
-    # The others finish; the build waits (stuck) on their answer, and says so once.
+    # The others finish; the build waits (stuck) on their answer, with no second ping
+    # for the question he was already pinged about (q427 A).
     for name in ("form", "admin"):
         _, out = await built(engine, build["id"], name, tid(build, name))
         _, out = await check(engine, build["id"], name, tid(out["build"], name, "check_thread_id"))
     assert out["build"]["state"] == "stuck"
-    assert sum("stuck" in a[0] for a in bridge.alerts) == 1
+    assert sum("stuck" in a[0] for a in bridge.alerts) == 0
+    assert sum("needs your answer" in a[0] for a in bridge.alerts) == 1
 
     # He answers: the part goes on in its own session.
     status, out = await engine.resume(build["id"], {"part": "texts", "note": "B email instead"})
@@ -816,3 +829,328 @@ async def test_his_own_project_goes_live_as_the_plan_says(
     _, out = await built(engine, build["id"], "form", tid(build, "form"))
     await check(engine, build["id"], "form", tid(out["build"], "form", "check_thread_id"))
     assert "put it live only as the approved plan says" in bridge.messages[-1][1]
+
+
+# -- Jog's build dot (jog-dots, Casey 5 Dec: green only when something really runs) ----
+
+
+def _dot_build(state: str = "running", final: str = "", *part_states: str) -> Build:
+    parts = [
+        Part(name=f"p{i}", goal="g", works_when=["w"], state=s) for i, s in enumerate(part_states)
+    ]
+    return Build(
+        id="b",
+        title="T",
+        project_dir="/x",
+        planning_thread_id=1,
+        parts=parts,
+        state=state,
+        final=final,
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "final", "part_states", "dot"),
+    [
+        # finished -> no dot, whatever the parts say
+        ("finished", "passed", ("merged", "stopped"), ""),
+        # paused or any stopped part -> red, even while others build
+        ("paused", "", ("building",), "🔴"),
+        ("running", "", ("building", "stopped"), "🔴"),
+        ("stuck", "", ("merged", "stopped"), "🔴"),
+        # otherwise building / being checked -> green
+        ("running", "", ("building", "passed"), "🟢"),
+        ("running", "", ("check_failed", "merged"), "🟢"),
+        ("running", "", ("built", "merged"), "🟢"),
+        ("running", "", ("checking",), "🟢"),
+        ("running", "checking", ("merged", "merged"), "🟢"),
+        # otherwise done but waiting (passed / merging / merged) -> yellow
+        ("running", "", ("passed", "waiting"), "🟡"),
+        ("running", "", ("merging",), "🟡"),
+        ("running", "", ("merged", "merged"), "🟡"),
+        # otherwise nothing runs -> no dot
+        ("running", "", ("waiting",), ""),
+    ],
+)
+def test_build_dot_table_in_precedence_order(
+    state: str, final: str, part_states: tuple[str, ...], dot: str
+) -> None:
+    assert build_dot(_dot_build(state, final, *part_states)) == dot
+
+
+def test_jog_line_carries_the_dot_only_with_the_flag(
+    tmp_path: Path, parts: tuple[FakeBridge, FakeGit, MemStore]
+) -> None:
+    build = _dot_build("running", "", "building", "merged")
+    plain = engine_for(tmp_path, parts).jog_line(build)
+    assert not plain.startswith("🟢")
+    dotted = engine_for(tmp_path, parts, jog_dots=True).jog_line(build)
+    assert dotted == f"🟢 {plain}"
+    waiting = _dot_build("running", "", "waiting")
+    assert engine_for(tmp_path, parts, jog_dots=True).jog_line(waiting) == (
+        engine_for(tmp_path, parts).jog_line(waiting)
+    )
+
+
+def test_jog_dots_flag_is_off_by_default(monkeypatch: Any) -> None:
+    monkeypatch.delenv("CCDB_JOG_DOTS", raising=False)
+    assert UltrabuildConfig.from_env().jog_dots is False
+    monkeypatch.setenv("CCDB_JOG_DOTS", "on")
+    assert UltrabuildConfig.from_env().jog_dots is True
+
+
+# -- two strikes, then a redesign (CCDB_ULTRABUILD_TWO_STRIKES) -------------------
+
+
+async def _fail_check(engine: UltrabuildEngine, build_id: str, name: str) -> dict[str, Any]:
+    """The part reports built, its checker fails it; returns the build after the fail."""
+    build = await engine.load(build_id)
+    assert build is not None and build.part(name) is not None
+    _, out = await built(engine, build_id, name, str(build.part(name).thread_id))  # type: ignore[union-attr]
+    _, out = await check(engine, build_id, name, tid(out["build"], name, "check_thread_id"), "fail")
+    return out["build"]
+
+
+def _part(build: dict[str, Any], name: str) -> dict[str, Any]:
+    return next(p for p in build["parts"] if p["name"] == name)
+
+
+@pytest.mark.asyncio
+async def test_two_strikes_stop_wakes_a_redesign_and_resume_starts_fresh(
+    http: tuple[TestClient, Any], tmp_path: Path, parts: tuple[FakeBridge, FakeGit, MemStore]
+) -> None:
+    client, api = http
+    bridge, _, store = parts
+    engine = api.ultrabuild.engine = engine_for(tmp_path, parts, two_strikes=True)
+    _, out = await engine.start(plan(tmp_path))
+    build_id = out["build"]["id"]
+    old_thread = int(tid(out["build"], "form"))
+    worktree = _part(out["build"], "form")["worktree"]
+
+    build = await _fail_check(engine, build_id, "form")
+    assert _part(build, "form")["state"] == "building"  # strike one: fix it
+    assert _part(build, "form")["failed_checks"] == 1
+    wakes_before = [m for m in bridge.messages if m[0] == PLANNING]
+    build = await _fail_check(engine, build_id, "form")
+    form = _part(build, "form")
+    assert (form["state"], form["failed_checks"]) == ("stopped", 2)
+    wakes = [m for m in bridge.messages if m[0] == PLANNING][len(wakes_before) :]
+    assert len(wakes) == 1
+    wake = wakes[0][1]
+    for step in ("redesign", "existing code", "second AI", "impossible", "shrink or split"):
+        assert step in wake.lower() or step in wake, step
+    assert not bridge.alerts  # nothing for Casey yet
+
+    # Resume with the design: a new builder session in the same worktree.
+    Path(worktree).mkdir(parents=True, exist_ok=True)  # the real worktree is still there
+    sessions_before = len(bridge.by_title("build form"))
+    status, out = await engine.resume(build_id, {"part": "form", "note": "design: see design.md"})
+    assert status == 200
+    form = _part(out["build"], "form")
+    assert form["state"] == "building"
+    assert int(form["thread_id"]) != old_thread
+    new = bridge.by_title("build form")
+    assert len(new) == sessions_before + 1
+    assert new[-1]["working_dir"] == worktree
+    assert "design: see design.md" in new[-1]["prompt"]
+    assert old_thread in bridge.closed
+    assert form["failed_checks"] == 2  # never reset by a resume
+
+    # Strike three: counted on, shown by GET and in the saved record; fixed in place.
+    build = await _fail_check(engine, build_id, "form")
+    assert _part(build, "form")["state"] == "building"
+    resp = await client.get(f"/api/builds/{build_id}")
+    assert _part((await resp.json())["build"], "form")["failed_checks"] == 3
+    reloaded = UltrabuildEngine(store, bridge, parts[1], config(tmp_path, two_strikes=True))
+    saved = await reloaded.load(build_id)
+    assert saved is not None and saved.part("form").failed_checks == 3  # type: ignore[union-attr]
+
+    # Strike four: stops and the planning chat asks Casey as urgent, no third design.
+    n = len(bridge.messages)
+    build = await _fail_check(engine, build_id, "form")
+    form = _part(build, "form")
+    assert (form["state"], form["failed_checks"]) == ("stopped", 4)
+    wake = [m for m in bridge.messages[n:] if m[0] == PLANNING][-1][1]
+    assert "urgent" in wake and "the owner" in wake
+    assert "redesign" not in wake.lower().replace("no third redesign", "")
+    assert "shrink or split" not in wake
+
+
+@pytest.mark.asyncio
+async def test_two_strikes_off_keeps_the_old_rounds(
+    tmp_path: Path, parts: tuple[FakeBridge, FakeGit, MemStore]
+) -> None:
+    engine = engine_for(tmp_path, parts)  # max_check_rounds 3, flag off
+    _, out = await engine.start(plan(tmp_path))
+    build_id = out["build"]["id"]
+    for _ in range(2):
+        build = await _fail_check(engine, build_id, "form")
+    assert _part(build, "form")["state"] == "building"
+    assert _part(build, "form")["failed_checks"] == 2
+
+
+def test_two_strikes_flag_is_off_by_default(monkeypatch: Any) -> None:
+    monkeypatch.delenv("CCDB_ULTRABUILD_TWO_STRIKES", raising=False)
+    assert UltrabuildConfig.from_env().two_strikes is False
+    monkeypatch.setenv("CCDB_ULTRABUILD_TWO_STRIKES", "on")
+    assert UltrabuildConfig.from_env().two_strikes is True
+
+
+# -- long resume notes ----------------------------------------------------------
+
+
+async def _stop_texts(engine: UltrabuildEngine, build: dict[str, Any]) -> None:
+    await engine.report(
+        build["id"],
+        {
+            "part": "texts",
+            "kind": "surprise",
+            "thread_id": tid(build, "texts"),
+            "token": await tok(engine, build["id"], "texts"),
+            "summary": "the text service costs money",
+            "cards": ["A pay, B email instead"],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_long_resume_note_is_saved_whole_as_a_file(
+    tmp_path: Path, parts: tuple[FakeBridge, FakeGit, MemStore]
+) -> None:
+    bridge, _, _ = parts
+    engine = engine_for(tmp_path, parts, long_notes=True)
+    _, out = await engine.start(plan(tmp_path))
+    build = out["build"]
+    await _stop_texts(engine, build)
+    line = "Contract: the text goes out within a minute.\n  - test: empty form\n"
+    note = (line * 200)[:4999] + "Z"
+    assert len(note) == 5000
+    status, _ = await engine.resume(build["id"], {"part": "texts", "note": note})
+    assert status == 200
+    files = list((tmp_path / "design" / "ultrabuild" / build["id"]).glob("texts-note-*.md"))
+    assert len(files) == 1
+    assert files[0].read_text(encoding="utf-8") == note  # all 5000 characters, as written
+    thread, sent = bridge.messages[-1]
+    assert thread == int(tid(build, "texts"))
+    assert len(sent) < 2000
+    assert str(files[0]) in sent
+
+    # A second long note for the same part gets its own file.
+    await _stop_texts(engine, build)
+    await engine.resume(build["id"], {"part": "texts", "note": note + "!"})
+    files = sorted((tmp_path / "design" / "ultrabuild" / build["id"]).glob("texts-note-*.md"))
+    assert [f.name for f in files] == ["texts-note-1.md", "texts-note-2.md"]
+
+    # 2000 characters plus a final newline is over the limit: it is saved too.
+    await _stop_texts(engine, build)
+    edge = "x" * 2000 + "\n"
+    await engine.resume(build["id"], {"part": "texts", "note": edge})
+    third = tmp_path / "design" / "ultrabuild" / build["id"] / "texts-note-3.md"
+    assert third.read_text(encoding="utf-8") == edge
+
+
+@pytest.mark.asyncio
+async def test_short_resume_note_goes_through_unchanged(
+    tmp_path: Path, parts: tuple[FakeBridge, FakeGit, MemStore]
+) -> None:
+    bridge, _, _ = parts
+    engine = engine_for(tmp_path, parts, long_notes=True)
+    _, out = await engine.start(plan(tmp_path))
+    build = out["build"]
+    await _stop_texts(engine, build)
+    note = ("B email instead.\n  - test: an empty form\n\n" * 20)[:299] + "Z"
+    assert len(note) == 300 and "\n  -" in note
+    await engine.resume(build["id"], {"part": "texts", "note": note})
+    assert note in bridge.messages[-1][1]  # line breaks and indentation kept
+    # Leading indentation and a final newline are kept too (check 2).
+    await _stop_texts(engine, build)
+    code = ("    assert result == expected\n" * 20)[:299] + "\n"
+    assert len(code) == 300 and code.startswith("    ")
+    await engine.resume(build["id"], {"part": "texts", "note": code})
+    assert code in bridge.messages[-1][1]
+    assert not (tmp_path / "design" / "ultrabuild").exists()
+
+
+def test_long_notes_flag_is_off_by_default(monkeypatch: Any) -> None:
+    monkeypatch.delenv("CCDB_ULTRABUILD_LONG_NOTES", raising=False)
+    assert UltrabuildConfig.from_env().long_notes is False
+    monkeypatch.setenv("CCDB_ULTRABUILD_LONG_NOTES", "on")
+    assert UltrabuildConfig.from_env().long_notes is True
+
+
+# -- brief texts: reuse first, 'Impossible:', checker lessons ----------------------
+
+
+def test_builder_brief_says_reuse_first_or_research_first_and_impossible(
+    tmp_path: Path,
+) -> None:
+    from claude_discord.ultrabuild_briefs import builder_prompt
+
+    body = plan(tmp_path)
+    body["parts"][1]["cards"] = ["Reuse first: persist-queue for the outbox"]
+    b, _ = parse_build_request(body, config(tmp_path))
+    assert b is not None
+    bare = builder_prompt(b, b.parts[0], "u")  # no 'Reuse first' card
+    assert "do code research first" in bare
+    assert "real, maintained and licensed" in bare
+    named = builder_prompt(b, b.parts[1], "u")
+    assert "do code research first" not in named
+    assert "Reuse what the 'Reuse first' card names" in named
+    for part in b.parts:
+        brief = builder_prompt(b, part, "u")
+        assert 'summary starting "Impossible:"' in brief
+
+
+def test_checker_brief_lists_lessons_and_finished_asks_checklist_per_miss(
+    tmp_path: Path,
+) -> None:
+    from claude_discord.ultrabuild_briefs import checker_prompt, finished_prompt
+
+    b, _ = parse_build_request(plan(tmp_path), config(tmp_path))
+    assert b is not None
+    part = b.parts[0]
+    assert "Lessons the builder was given" not in checker_prompt(b, part, "u")
+    brief = checker_prompt(b, part, "u", lessons=["Run make verify early."])
+    assert "Lessons the builder was given" in brief and "- Run make verify early." in brief
+    assert "checklist line" not in finished_prompt(b)
+    cmd = "python3 /x/lessons.py"
+    # No part check failed: the planning session still compares checker passes with
+    # later failures and adds one checklist line per real checker miss.
+    plain = finished_prompt(b, lessons_cmd=cmd)
+    assert "one checklist line for each real checker miss" in plain
+    assert f'{cmd} add --build {b.id} "Checklist:' in plain
+    # The usual miss: every part check passed, then the whole-thing try failed.
+    b.events.append("10:00 whole try failed")
+    b.final, b.final_proof = "passed", "the page shows bookings"
+    done = finished_prompt(b, lessons_cmd=cmd)
+    assert "- the whole-thing try failed after the part checks passed" in done
+    assert f'{cmd} add --build {b.id} "Checklist:' in done
+
+
+@pytest.mark.asyncio
+async def test_engine_gives_the_checker_active_lessons_when_on(tmp_path: Path) -> None:
+    from claude_discord import ultrabuild_lessons as ul
+
+    path = tmp_path / "LESSONS.md"
+    ul.add_lesson(path, "b0", "Run make verify early.")
+    bridge = FakeBridge()
+    cfg = config(tmp_path, lessons=True, lessons_file=str(path))
+    engine = UltrabuildEngine(MemStore(), bridge, FakeGit(), cfg)
+    _, out = await engine.start(plan(tmp_path, parts=[plan(tmp_path)["parts"][0]]))
+    await built(engine, out["build"]["id"], "form", tid(out["build"], "form"))
+    checker = bridge.sessions[-1]["prompt"]
+    assert checker.startswith("[ULTRABUILD CHECK")
+    assert "- Run make verify early." in checker
+    engine.close()
+
+
+def test_checklist_lines_do_not_count_toward_the_three_lessons_cap(tmp_path: Path) -> None:
+    from claude_discord import ultrabuild_lessons as ul
+
+    path = tmp_path / "LESSONS.md"
+    for text in ("one", "two", "three"):
+        assert ul.add_lesson(path, "b1", f"Lesson {text}.") is None
+    assert ul.add_lesson(path, "b1", "Lesson four.") is not None
+    assert ul.add_lesson(path, "b1", "Checklist: run make verify before built.") is None
+    assert ul.add_lesson(path, "b1", "Checklist: try the form with an empty name.") is None
+    assert "Checklist: run make verify before built." in ul.active_lessons(path)

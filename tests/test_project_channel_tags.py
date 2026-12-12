@@ -178,3 +178,20 @@ class TestStart:
         for _ in range(3):
             await __import__("asyncio").sleep(0)
         add_tags.assert_awaited_once()
+
+
+class TestWordSameAsFolder:
+    """The whole-thing check (8 Dec 2026): Bellatrix's folder word is 'bellatrix',
+    so its channel must stay '🏴‍☠️-bellatrix', never become '...-bellatrix-bellatrix'."""
+
+    async def test_no_rename_when_the_word_is_the_folder_name(
+        self, on: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_FOLDER_LABELS", "bellatrix=bellatrix,blue-harbor=vega")
+        category = _Category(["🏴‍☠️-bellatrix", "🎬-blue-harbor"])
+        renames = _editable(category)
+        done = await pc.ProjectChannels(_Bot(category)).add_tags()
+        assert done == [("🎬-blue-harbor", "🎬-blue-harbor-vega")] == renames
+
+    def test_a_new_channel_name_skips_a_word_equal_to_the_folder(self) -> None:
+        assert pc.channel_name("/x/bellatrix", {}, {"bellatrix": "bellatrix"}) == "📂-bellatrix"

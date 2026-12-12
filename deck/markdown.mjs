@@ -40,7 +40,12 @@ export function md(text) {
         })()
       : m
   );
-  const formatted = formatInline(withLinks);
+  // Bare http(s) addresses become clickable too (The owner, 12 Dec: "make the links be hyperlinks").
+  const withBare = withLinks.replace(/(^|[\s(])(https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"])/g, (m, pre, url) => {
+    links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+    return `${pre}\0LINK${links.length - 1}\0`;
+  });
+  const formatted = formatInline(withBare);
   // Content is already escaped, so this injects only our safe tags.
   return formatted
     .replace(/\0LINK(\d+)\0/g, (m, n) => links[Number(n)] ?? m)

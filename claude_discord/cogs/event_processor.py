@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from claude_code_core.approvals import (
     elicitation_form_prompt,
@@ -46,6 +47,9 @@ from claude_code_core.types import ElicitationRequest
 from ..claude.types import AskQuestion, MessageType, SessionState, StreamEvent, ToolUseEvent
 from ..collision import extract_written_paths
 from .run_config import RunConfig
+
+if TYPE_CHECKING:
+    from ..database.decision_repo import DecisionRepository
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +144,11 @@ def _completion_fields(event: StreamEvent, runner: object) -> tuple[tuple[str, s
 
 
 async def _jog_notice(
-    config: RunConfig, level: NoticeLevel, fields: tuple[tuple[str, str], ...]
+    config: RunConfig,
+    level: NoticeLevel,
+    fields: tuple[tuple[str, str], ...],
+    *,
+    reply_text: str = "",
 ) -> Notice | None:
     """Jog in place of the "Done" card when the instance turned it on, else None.
 
@@ -148,13 +156,15 @@ async def _jog_notice(
     API); the waiting count from the Deck's files. Any failure falls back to "Done".
     """
     from ..goal_card import load_goal_card
-    from ..jog import JogSettings, build_jog_notice, gather_jog_facts
+    from ..jog import JogSettings, build_jog_notice, by_folder, gather_jog_facts
+    from .scheduler import scheduled_finish_on
 
     settings = JogSettings.from_env()
     working_dir = getattr(config.runner, "working_dir", None)
     if (
         settings is None
-        or config.unattended  # nobody watches a scheduled run: plain "Done", no Deck nudge
+        # A scheduled run gets plain "Done" unless it finishes like any chat (The owner, 7 Dec).
+        or (config.unattended and not scheduled_finish_on())
         or config.session_origin != "discord"  # Teams etc. keep "Done": no Deck links there
         or not isinstance(working_dir, str)
         or not working_dir
@@ -168,8 +178,10 @@ async def _jog_notice(
         except Exception:
             logger.warning("Jog: goal card unreadable", exc_info=True)
     helpers = await _jog_helpers(config, store)
+    here = await _jog_here(config, store)
     busy, waiting_all, status_read, more_choices = await _jog_busy(config)
     crews = await _jog_crews(store)
+    yeses_open, yeses_unsorted = await _jog_yeses(config, settings.deck_home, working_dir)
     try:
         facts = await gather_jog_facts(
             settings,
@@ -184,12 +196,36 @@ async def _jog_notice(
             crew=_jog_crew(config),
             crews=crews,
             more_choices=more_choices,
+            yeses_open=yeses_open,
+            yeses_unsorted=yeses_unsorted,
+            by_folder=by_folder() and status_read,
+            here=here,
         )
     except Exception:
         logger.warning("Jog: couldn't gather facts; showing Done", exc_info=True)
         return None
     footer = " | ".join(value for _, value in fields)
-    return build_jog_notice(facts, level=level, footer=footer)
+    return build_jog_notice(
+        facts,
+        level=level,
+        footer=footer,
+        last_line=await _cards_waiting_line(settings, working_dir, reply_text),
+    )
+
+
+async def _cards_waiting_line(settings: object, folder: str, reply_text: str) -> str:
+    """Jog's last line, "**🟡 N cards waiting on the Deck**", or "" (off, no Deck, none
+    on this project's tab, or the reply already ends with it)."""
+    from .. import cards_waiting
+
+    if not cards_waiting.enabled():
+        return ""
+    try:
+        home = getattr(settings, "deck_home", None)
+        return await asyncio.to_thread(cards_waiting.jog_line, home, folder, reply_text)
+    except Exception:
+        logger.warning("Jog: cards-waiting count failed; line left out", exc_info=True)
+        return ""
 
 
 def _jog_folder(config: RunConfig) -> str | None:
@@ -221,7 +257,8 @@ async def _jog_crews(store: object) -> dict[str, str]:
 async def _jog_busy(
     config: RunConfig,
 ) -> tuple[tuple[str, ...], str | None, bool, tuple[str, ...]]:
-    """Ultraplan's Jog: a plain-words block per project with something going on,
+    """Ultraplan's Jog (every chat's with Jog by folder, then one line each): a
+    plain-words block per project with something going on,
     what waits on them across every project (None outside Ultraplan: the chat's own
     tab counts), whether the live data was read (so "nothing running" is only said
     when true), and next choices from other projects' open cards (The owner, 5 Dec).
@@ -229,20 +266,174 @@ async def _jog_busy(
     The Discord Bot's own story is Ultraplan's goal card, so its folder (and
     Ultraplan's working folder) gets no block of its own."""
     from .. import folder_labels, ultraplan_status
+    from ..jog import by_folder
     from ..ultraplan import is_ultraplan
 
-    if not ultraplan_status.enabled() or not is_ultraplan(config.surface.thread_key):
+    ultraplan = is_ultraplan(config.surface.thread_key)
+    if not ultraplan_status.enabled() or not (ultraplan or by_folder()):
         return (), None, False, ()
     snapshot = await ultraplan_status.snapshot()
     if snapshot is None:
         return (), None, False, ()
-    skip = [folder_labels.bot_folder()]
+    skip = [folder_labels.bot_folder()] if ultraplan else []
     working_dir = getattr(config.runner, "working_dir", None)
     if isinstance(working_dir, str) and working_dir:
         skip.append(working_dir)
-    blocks = ultraplan_status.project_blocks(snapshot, skip=skip)
+    if by_folder():
+        # Picture A (The owner, 5 Dec): one short line per other folder with something going on.
+        blocks = ultraplan_status.project_blocks(snapshot, skip=skip, max_chars=0)
+    else:
+        blocks = ultraplan_status.project_blocks(snapshot, skip=skip)
+    if not ultraplan:
+        return blocks, None, True, ()
     choices = ultraplan_status.project_choices(snapshot, skip=skip)
     return blocks, ultraplan_status.jog_waiting(snapshot), True, choices
+
+
+#: Decision stores opened by Jog (db path -> repo); the seed is loaded once per path.
+_DECISION_STORES: dict[str, DecisionRepository] = {}
+_DECISION_LOCK = asyncio.Lock()
+#: Build decisions that still count as "not built yet".
+_NOT_BUILT = ("decided", "building")
+
+
+def _decisions_jog_on() -> bool:
+    return os.environ.get("CCDB_DECISIONS_JOG", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+async def _decision_store() -> DecisionRepository:
+    """The decision repository on the bot's notifications DB (the one the API serves),
+    opened like ``ApiServer.decision_store``: tables made and the reviewed seed loaded
+    (insert-if-absent, so stored states are kept) once per process."""
+    from .. import decisions
+    from ..database.decision_repo import DecisionRepository
+    from ..deployment import DataLayout
+
+    path = DataLayout.from_env().notifications_db
+    async with _DECISION_LOCK:
+        repo = _DECISION_STORES.get(path)
+        if repo is None:
+            repo = DecisionRepository(path)
+            await repo.init_db()
+            seed = decisions.seed_path()
+            if seed.is_file():
+                await repo.import_seed(decisions.load_seed(seed))
+            _DECISION_STORES[path] = repo
+        return repo
+
+
+def _is_bot_chat(config: RunConfig, working_dir: str) -> bool:
+    """Ultraplan, or a chat working in the Discord Bot's own project (decision repo)."""
+    from .. import decisions
+    from ..deck_status import project_root
+    from ..ultraplan import is_ultraplan
+
+    if is_ultraplan(config.surface.thread_key):
+        return True
+    return project_root(working_dir) == project_root(decisions.project_root())
+
+
+async def _jog_yeses(
+    config: RunConfig, deck_home: Path | None, working_dir: str
+) -> tuple[int | None, int]:
+    """The owner's yeses not built yet (build decisions decided or building) and answered
+    Discord Bot cards nobody has sorted yet (q886 A). Only the bot's own chats and
+    Ultraplan, only with ``CCDB_DECISIONS_JOG=on`` and a Deck; (None, 0) otherwise or
+    when anything can't be read, so the rest of the Jog is never held up.
+
+    Each refresh records new answered cards once as waiting to be sorted
+    (``ingest_answers`` with no classification): stored records keep their state."""
+    from .. import decisions
+    from ..deck_cards import DeckWriter
+    from ..jog import GATHER_TIMEOUT_S
+
+    if deck_home is None or not _decisions_jog_on() or not _is_bot_chat(config, working_dir):
+        return None, 0
+
+    async def read() -> tuple[int, int]:
+        store = await _decision_store()
+        # Reading needs only the Deck's files; the writer's server is never run here.
+        deck = DeckWriter(home=deck_home, server=Path(os.devnull), node="")
+        cards = await asyncio.to_thread(deck.tab_cards, decisions.project_root())
+        await decisions.ingest_answers(store, (card for _, card in cards), {})
+        builds = await store.list(kind="build")
+        open_count = sum(1 for row in builds if row["state"] in _NOT_BUILT)
+        return open_count, len(await store.unclassified())
+
+    try:
+        return await asyncio.wait_for(read(), GATHER_TIMEOUT_S)
+    except Exception:
+        logger.warning("Jog: decision store unreadable; yeses line left out", exc_info=True)
+        return None, 0
+
+
+def _own_folders(config: RunConfig) -> set[str] | None:
+    """Jog by folder: the folder names whose helpers show under this chat's own section
+    (Ultraplan's is the Discord Bot); None when Jog isn't grouped by folder."""
+    from .. import folder_labels
+    from ..deck_status import project_root
+    from ..jog import by_folder
+    from ..ultraplan import is_ultraplan
+
+    if not by_folder():
+        return None
+    names: set[str] = set()
+    working_dir = getattr(config.runner, "working_dir", None)
+    if isinstance(working_dir, str) and working_dir:
+        names.add(project_root(working_dir).name.lower())
+    if is_ultraplan(config.surface.thread_key):
+        names.add(folder_labels.bot_folder().lower())
+    return names
+
+
+async def _jog_here(config: RunConfig, store: object) -> tuple[str, ...]:
+    """Jog by folder: other chats and helpers running in this chat's own folder, in
+    plain words (The owner, 5 Dec: a chat or helper shows under its own working folder).
+
+    Read from the live session registry; this chat itself, Ultraplan, and this chat's
+    real helpers already in "Helpers working" are left out (its side chats show)."""
+    from .. import hidden_helpers
+    from ..deck_status import project_root
+    from ..goal_card import load_goal_card
+    from ..session_family import is_helper, load_meta, parent_of
+    from ..ultraplan import thread_id as ultraplan_thread_id
+
+    own = _own_folders(config)
+    if not own or config.registry is None:
+        return ()
+    me = config.surface.thread_key
+    skip = {me, ultraplan_thread_id()}
+    # This chat's real helpers are already in "Helpers working"; its side chats are not.
+    listed = hidden_helpers.enabled()
+    words: list[str] = []
+    unnamed = 0
+    try:
+        for session in config.registry.list_active():
+            folder = session.working_dir
+            if session.thread_id in skip or not folder:
+                continue
+            if project_root(folder).name.lower() not in own:
+                continue
+            meta = await load_meta(store, session.thread_id) or {}  # type: ignore[arg-type]
+            if listed and is_helper(meta) and parent_of(meta) == me:
+                continue
+            card = await load_goal_card(store, session.thread_id)  # type: ignore[arg-type]
+            task = (session.description or "").strip()
+            label = (
+                hidden_helpers.short_title(str(meta.get("title") or ""))
+                or (card.now if card is not None else "")
+                or ("" if task.startswith(("📨", "[", "<")) else task)
+            )
+            if label:
+                words.append(" ".join(label.split())[:120])
+            else:
+                unnamed += 1
+    except Exception:
+        logger.warning("Jog: this folder's running chats unreadable", exc_info=True)
+        return ()
+    if unnamed:
+        words.append(f"{unnamed} more chat{'s' if unnamed > 1 else ''} working")
+    return tuple(dict.fromkeys(words))
 
 
 async def _jog_helpers(config: RunConfig, store: object) -> tuple[str, ...]:
@@ -253,7 +444,7 @@ async def _jog_helpers(config: RunConfig, store: object) -> tuple[str, ...]:
         return ()
     try:
         return await hidden_helpers.open_helper_labels(
-            store, config.repo, config.surface.thread_key
+            store, config.repo, config.surface.thread_key, folders=_own_folders(config)
         )
     except Exception:
         logger.warning("Jog: helper list unreadable", exc_info=True)
@@ -515,7 +706,12 @@ class EventProcessor:
 
             # Interrupt the runner so _run_helper can rerun with a guardrail.
             # Skip when post_compact_rerun=True (guardrail already active; avoid loops).
-            if not self._config.post_compact_rerun:
+            # With CCDB_COMPACT_ONCE on, skip a manual compact too: the prompt is
+            # /compact itself, so a rerun would compact the fresh summary again.
+            manual_once = event.compact_trigger == "manual" and os.environ.get(
+                "CCDB_COMPACT_ONCE", ""
+            ).strip().lower() in {"1", "true", "on", "yes"}
+            if not self._config.post_compact_rerun and not manual_once:
                 self._compact_occurred = True
                 await self._config.runner.interrupt()
 
@@ -712,9 +908,13 @@ class EventProcessor:
 
     async def _on_rate_limit_event(self, event: StreamEvent) -> None:
         """Handle RATE_LIMIT_EVENT — persist latest rate limit info to usage_stats."""
-        if self._config.usage_repo is None or event.rate_limit_info is None:
+        if self._config.usage_repo is None:
             return
-        await self._config.usage_repo.upsert(event.rate_limit_info)
+        readings = event.rate_limit_windows
+        if readings is None:  # an event made by hand: only rate_limit_info is known
+            readings = (event.rate_limit_info,) if event.rate_limit_info is not None else ()
+        for reading in readings:
+            await self._config.usage_repo.upsert(reading)
 
     async def _save_result_identity(self, repo: SessionRepository, session_id: str) -> bool:
         """Persist a successful result's ID unless a newer run replaced this binding."""
@@ -759,6 +959,8 @@ class EventProcessor:
         last_assistant_url: str | None = self._state.last_assistant_url
         last_assistant_text: str = self._state.accumulated_text
 
+        # What a stream-only reply showed (for Jog's cards-waiting check; read only).
+        streamed_text = self._state.partial_text if self._streamer.has_content else ""
         if self._streamer.has_content:
             await self._streamer.finalize()
             self._assistant_text_sent = True
@@ -802,7 +1004,9 @@ class EventProcessor:
                 level, title = turn_outcome(last_assistant_text)
                 if self._config.unattended:
                     level, title = NoticeLevel.SUCCESS, "Done"
-                notice = await _jog_notice(self._config, level, fields)
+                notice = await _jog_notice(
+                    self._config, level, fields, reply_text=streamed_text or last_assistant_text
+                )
                 await self._config.surface.send_notice(
                     notice or Notice(level=level, title=title, fields=fields)
                 )

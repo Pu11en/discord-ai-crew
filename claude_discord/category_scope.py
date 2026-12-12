@@ -16,10 +16,10 @@ def category_allowed(channel: Any) -> bool:
     allowed = {int(value.strip()) for value in raw.split(",") if value.strip().isdigit()}
     # CCDB_PROJECT_CHANNELS: this instance's own PROJECTS category is inside its
     # boundary, or its project threads would be made and then never answered.
-    from .project_channels import category_id, enabled
+    from .project_channels import enabled, project_category_ids
 
     if enabled():
-        allowed.add(category_id() or 0)
+        allowed |= project_category_ids()
     if isinstance(channel, discord.Thread):
         channel = channel.parent
     return getattr(channel, "category_id", None) in allowed

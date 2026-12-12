@@ -18,6 +18,10 @@ failed check goes ``check_failed → building`` (the findings go back to the sam
 part session) up to ``max_check_rounds``; a surprise, too many failed checks or
 a failed merge stop only that part (``stopped``). Every session the build starts
 or wakes uses one run of its budget; at the budget the build pauses.
+
+With one build at a time on (``CCDB_ULTRABUILD_ONE_AT_A_TIME``) a build that would
+start, resume or go on while another build runs waits ``queued`` and takes its turn
+by itself when the slot frees; a build the owner stopped holds no slot and stays stopped.
 """
 
 from __future__ import annotations
@@ -30,11 +34,14 @@ import os
 import re
 import secrets
 import shlex
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import ultrabuild_lessons
+from .backend_settings import NO_EFFORT
 from .ultrabuild_briefs import (
     builder_prompt,
     checker_prompt,
@@ -43,6 +50,7 @@ from .ultrabuild_briefs import (
     final_prompt,
     finished_prompt,
     fix_prompt,
+    held_up_prompt,
     merge_prompt,
     nudge_prompt,
     paused_prompt,
@@ -73,6 +81,8 @@ SCREENSHOT_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 DEFAULT_MAX_PARALLEL = 10
 DEFAULT_MAX_CHECK_ROUNDS = 3
 DEFAULT_PART_MINUTES = 240
+#: A part unfinished this long after it started, while others merged, holds the build up.
+HELD_UP_MINUTES = 120
 #: How often the Deck's Builds note refreshes its minutes while nothing reports.
 PROGRESS_REFRESH_SECONDS = 300
 
@@ -96,6 +106,8 @@ class PartState(StrEnum):
 
 class BuildState(StrEnum):
     RUNNING = "running"
+    #: One build at a time: waiting in line for the running build to finish.
+    QUEUED = "queued"
     PAUSED = "paused"
     FINISHED = "finished"
     STUCK = "stuck"
@@ -115,11 +127,25 @@ ACTIVE = frozenset(
 
 
 _ON = ("1", "on", "true", "yes")
+#: The optional steps a build can skip to test whether they help (q489 A).
+TRIAL_STEPS = ("try_first", "final", "lessons")
 
 #: Sent to each stopped build session when the owner says go on.
 GO_ON_PROMPT = (
     "▶️ the owner stopped this build for a while and has now said go on. Your turn was cut off: "
     "read ULTRABUILD-PROGRESS.md and `git status`, then carry on exactly where you were."
+)
+
+#: After a bot restart: the note a building part's cut-off session goes on with.
+PICKUP_NOTE = (
+    "The bot restarted and cut your turn off; nothing you committed or saved is lost. "
+    "Read ULTRABUILD-PROGRESS.md and `git status` in your worktree, then carry on exactly "
+    "where you were."
+)
+#: After a bot restart: sent to a checker whose check was cut off.
+PICKUP_CHECK_PROMPT = (
+    "▶️ The bot restarted and cut your check off. Check the same commit as before: carry on "
+    "where you were and report your verdict with the command from your brief."
 )
 
 
@@ -146,7 +172,18 @@ class UltrabuildConfig:
     builder_model: str = "opus"
     checker_backend: str = "claude"
     checker_model: str = "opus"
+    #: Thinking level per role (``CCDB_ULTRABUILD_ROLE_EFFORT``, q487 A): builders
+    #: xhigh, checkers high, merge sessions the CLI default (""); each changeable by
+    #: ``CCDB_ULTRABUILD_{BUILDER,CHECKER,MERGE}_EFFORT``. Off: "" for all (as before:
+    #: inherited). ``NO_EFFORT`` drops any inherited level (the merge default when on).
+    builder_effort: str = ""
+    checker_effort: str = ""
+    merge_effort: str = ""
     alerts_channel_id: int | None = None
+    #: The #builds channel (DISCORD ALERTS group, ``CCDB_BUILDS_CHANNEL_ID``): part passes
+    #: and the finished message post there; the planning chat keeps "Build started",
+    #: questions for them and the finished message. Unset: they go to the planning chat.
+    builds_channel_id: int | None = None
     #: A session that has not reported for this long gets one reminder; at
     #: ``stop_minutes`` (counted from the same start) its part stops (an alert,
     #: not an endless wait). ``stop_minutes`` not after the reminder = twice it.
@@ -159,6 +196,8 @@ class UltrabuildConfig:
     #: run hidden (no Discord thread, transcript in the build folder) and progress
     #: shows as a Builds note on the project's Deck tab (``CCDB_DECK_HOME``).
     quiet: bool = False
+    #: Jog's build line starts with a dot worked out by :func:`build_dot`.
+    jog_dots: bool = False
     deck_home: str = ""
     stop_minutes: int = 0
     #: Builds with at least this many parts end with one whole-thing try by a
@@ -169,6 +208,33 @@ class UltrabuildConfig:
     #: Parts whose goal is something the owner looks at build a small try-it version
     #: first and may hand in a screenshot.
     try_first: bool = False
+    #: Two strikes (``CCDB_ULTRABUILD_TWO_STRIKES``, q479 A): a part stops after its 2nd
+    #: failed check for a redesign (resumed as a fresh session), and after its 4th to ask
+    #: the owner; failed checks count for the whole build. Off: ``max_check_rounds`` as before.
+    two_strikes: bool = False
+    #: Long resume notes (``CCDB_ULTRABUILD_LONG_NOTES``): a resume note over
+    #: ``MAX_NOTE_CHARS`` is saved whole in the project and the part gets its path.
+    long_notes: bool = False
+    #: Held up (``CCDB_ULTRABUILD_HELD_UP``, q483 D): when one part is still unfinished
+    #: ``HELD_UP_MINUTES`` after it started while others merged, the planning chat is
+    #: woken once to merge the merged parts into main now (local, no push, no restart).
+    held_up: bool = False
+    #: The finished prompt compares this build's numbers with the previous build's
+    #: and builds may be posted with ``trial_off``. CCDB_ULTRABUILD_STEP_TRIALS.
+    step_trials: bool = False
+    #: One build at a time (``CCDB_ULTRABUILD_ONE_AT_A_TIME``, q1194 A): a build that
+    #: would start, resume or go on while another holds the slot waits in line
+    #: (``queued``) and starts by itself when the slot frees.
+    one_at_a_time: bool = False
+    #: Build news to the planning chat's newest open part (``CCDB_ULTRABUILD_NEWEST_CHAT``):
+    #: a closed planning chat with no part 2 recorded falls back to the newest open main
+    #: chat of the build's project folder (the bridge's ``newest_chat``).
+    newest_chat: bool = False
+    #: Pickup after a restart (``CCDB_ULTRABUILD_PICKUP``): when the bot starts, a part
+    #: shown building or checking whose session no longer runs goes on in its own
+    #: worktree at once (no failed check counted); one that cannot go on (its worktree
+    #: is gone) stops with one Alerts line. Needs the bridge's ``session_running``.
+    pickup: bool = False
 
     def stop_after(self) -> int:
         """Minutes of silence after which a part stops (always after the reminder)."""
@@ -186,9 +252,16 @@ class UltrabuildConfig:
         )
         stop = _env_int("CCDB_ULTRABUILD_STOP_MINUTES", 0, low=5, high=20160)
         alerts = os.getenv("CCDB_ALERTS_CHANNEL_ID", "").strip()
+        builds = os.getenv("CCDB_BUILDS_CHANNEL_ID", "").strip()
         root = os.path.expanduser(os.getenv("CCDB_ULTRABUILD_WORKTREE_ROOT", "").strip()) or str(
             Path.home() / ".local" / "state" / "ccdb" / "ultrabuild"
         )
+        role_effort = _env_on("CCDB_ULTRABUILD_ROLE_EFFORT")
+
+        def effort(role: str, default: str) -> str:
+            value = os.getenv(f"CCDB_ULTRABUILD_{role}_EFFORT", "").strip()
+            return value or (default if role_effort else "")
+
         return cls(
             enabled=_env_on("CCDB_ULTRABUILD"),
             max_parallel=_env_int("CCDB_ULTRABUILD_MAX_PARALLEL", DEFAULT_MAX_PARALLEL, high=50),
@@ -200,18 +273,62 @@ class UltrabuildConfig:
             builder_model=os.getenv("CCDB_ULTRABUILD_MODEL", "").strip() or "opus",
             checker_backend=os.getenv("CCDB_ULTRABUILD_CHECKER_BACKEND", "").strip() or "claude",
             checker_model=os.getenv("CCDB_ULTRABUILD_CHECKER_MODEL", "").strip() or "opus",
+            builder_effort=effort("BUILDER", "xhigh"),
+            checker_effort=effort("CHECKER", "high"),
+            merge_effort=effort("MERGE", NO_EFFORT),
             alerts_channel_id=int(alerts) if alerts.isdigit() else None,
+            builds_channel_id=int(builds) if builds.isdigit() else None,
             part_timeout_minutes=remind,
             stop_minutes=stop if stop > remind else remind * 2,
             final_try_parts=_env_int("CCDB_ULTRABUILD_FINAL_TRY_PARTS", 0, low=0, high=MAX_PARTS),
             stop_dependants=_env_on("CCDB_ULTRABUILD_STOP_DEPENDANTS"),
             try_first=_env_on("CCDB_ULTRABUILD_TRY_FIRST"),
+            two_strikes=_env_on("CCDB_ULTRABUILD_TWO_STRIKES"),
+            long_notes=_env_on("CCDB_ULTRABUILD_LONG_NOTES"),
+            held_up=_env_on("CCDB_ULTRABUILD_HELD_UP"),
+            step_trials=_env_on("CCDB_ULTRABUILD_STEP_TRIALS"),
+            one_at_a_time=_env_on("CCDB_ULTRABUILD_ONE_AT_A_TIME"),
+            newest_chat=_env_on("CCDB_ULTRABUILD_NEWEST_CHAT"),
+            pickup=_env_on("CCDB_ULTRABUILD_PICKUP"),
             lessons=os.getenv("CCDB_ULTRABUILD_LESSONS", "").strip().lower() in _ON,
             lessons_file=os.path.expanduser(os.getenv("CCDB_ULTRABUILD_LESSONS_FILE", "").strip()),
             quiet=os.getenv("CCDB_ULTRABUILD_QUIET", "").strip().lower()
             in ("1", "on", "true", "yes"),
             deck_home=os.path.expanduser(os.getenv("CCDB_DECK_HOME", "").strip()),
+            jog_dots=_env_on("CCDB_JOG_DOTS"),
         )
+
+
+#: Part states with a session building or checking right now (green).
+_RUNNING_PARTS = frozenset(
+    {PartState.BUILDING, PartState.CHECK_FAILED, PartState.BUILT, PartState.CHECKING}
+)
+#: Part states done but waiting on them, a merge or go-live (yellow).
+_WAITING_PARTS = frozenset({PartState.PASSED, PartState.MERGING, PartState.MERGED})
+
+
+def build_dot(build: Build) -> str:
+    """Jog's dot for a build: green only when something really runs (The owner, 5 Dec).
+
+    In order: finished -> none; paused, stuck or a stopped part -> 🔴; a part
+    building or being checked (or the whole-thing try) -> 🟢; parts passed,
+    merging or merged -> 🟡; otherwise nothing runs -> none.
+    """
+    return dot_of(build.state, build.final, [p.state for p in build.parts])
+
+
+def dot_of(state: str, final: str, part_states: Iterable[str]) -> str:
+    """:func:`build_dot` from plain values (the pinned board reads builds as dicts)."""
+    states = set(part_states)
+    if state == BuildState.FINISHED:
+        return ""
+    if state in (BuildState.PAUSED, BuildState.STUCK) or PartState.STOPPED in states:
+        return "🔴"
+    if states & _RUNNING_PARTS or final == "checking":
+        return "🟢"
+    if states & _WAITING_PARTS:
+        return "🟡"
+    return ""
 
 
 @dataclass
@@ -254,6 +371,12 @@ class Part:
     #: (its minutes on the Deck's Builds note and in ``GET /api/builds``).
     started_at: str = ""
     ended_at: str = ""
+    #: Every failed check of this part over the whole build (never reset by a resume).
+    failed_checks: int = 0
+    #: Stopped for a redesign: its resume starts a fresh builder session.
+    fresh_start: bool = False
+    #: Resumed while its build waits in line: it goes on (with ``answer``) at its turn.
+    resume_queued: bool = False
 
 
 @dataclass
@@ -296,6 +419,11 @@ class Build:
     #: The state it had when he said stop (go on puts it back: a build paused at its
     #: budget stays paused, its running sessions carry on).
     held_from: str = ""
+    #: The one optional step this build skips (a step trial): "", "try_first",
+    #: "final" or "lessons".
+    trial_off: str = ""
+    #: When it started waiting in line (one build at a time); the longest wait goes next.
+    queued_at: str = ""
 
     def part(self, name: str) -> Part | None:
         return next((p for p in self.parts if p.name == name), None)
@@ -319,8 +447,49 @@ class Build:
     @classmethod
     def from_json(cls, raw: str) -> Build:
         data = json.loads(raw)
-        parts = [Part(**p) for p in data.pop("parts")]
-        return cls(parts=parts, **data)
+        parts = [Part(**_int_ids(p, _PART_IDS)) for p in data.pop("parts")]
+        return cls(parts=parts, **_int_ids(data, _BUILD_IDS))
+
+
+#: Saved id fields that must be numbers: a text id (hand edit, older writer) crashed
+#: every wake in ``is_headless_id`` (inbox, 4 Dec 2026).
+_BUILD_IDS = ("planning_thread_id", "user_id", "channel_id", "final_thread_id")
+_PART_IDS = ("thread_id", "check_thread_id", "merge_thread_id")
+
+
+def _int_ids(data: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip().isdigit():
+            data[key] = int(value)
+    return data
+
+
+def step_numbers(record: dict[str, Any]) -> dict[str, str]:
+    """A saved build's step-trial numbers; a value the record lacks is 'unavailable'."""
+    keys: tuple[str, ...] = ("first_check", "failed_checks", "hours", "sessions")
+    out: dict[str, str] = dict.fromkeys(keys, "unavailable")
+    parts = [p for p in record.get("parts") or [] if isinstance(p, dict)]
+    counts = [p.get("failed_checks") for p in parts]
+    if parts and all(isinstance(c, int) for c in counts):
+        clean = sum(1 for c in counts if c == 0)
+        out["first_check"] = f"{round(100 * clean / len(parts))}%"
+        out["failed_checks"] = str(sum(c for c in counts if isinstance(c, int)))
+    # a saved finish time only: the old clock-only event fallback could be days off
+    has_finish = bool(record.get("finished_at"))
+    minutes = ultrabuild_lessons.metrics(record).minutes if has_finish else None
+    if minutes is not None:
+        out["hours"] = f"{minutes / 60:.1f}"
+    if isinstance(record.get("runs_used"), int):
+        out["sessions"] = str(record["runs_used"])
+    return out
+
+
+def _numbers_line(n: dict[str, str]) -> str:
+    return (
+        f"first-check pass {n['first_check']}, failed checks {n['failed_checks']}, "
+        f"hours {n['hours']}, sessions {n['sessions']}"
+    )
 
 
 class BuildBridge(Protocol):
@@ -335,6 +504,7 @@ class BuildBridge(Protocol):
         working_dir: str,
         backend: str,
         model: str,
+        effort: str = "",
     ) -> int: ...
 
     async def message_session(self, thread_id: int, prompt: str) -> None: ...
@@ -425,6 +595,11 @@ def parse_build_request(data: object, config: UltrabuildConfig) -> tuple[Build |
     planning = _positive_int(data.get("planning_thread_id"))
     if planning is None:
         return None, "planning_thread_id is required (the session that answered the build card)"
+    trial_off = data.get("trial_off") or ""
+    if trial_off not in ("", *TRIAL_STEPS):
+        return None, f"trial_off names one step to skip: {', '.join(TRIAL_STEPS)}"
+    if trial_off and not config.step_trials:
+        return None, "trial_off needs step trials on (CCDB_ULTRABUILD_STEP_TRIALS)"
     raw_parts = data.get("parts")
     if not isinstance(raw_parts, list) or not 1 <= len(raw_parts) <= MAX_PARTS:
         return None, f"parts must be a list of 1 to {MAX_PARTS} parts"
@@ -454,6 +629,8 @@ def parse_build_request(data: object, config: UltrabuildConfig) -> tuple[Build |
         try_first = raw.get("try_first")
         if not isinstance(try_first, bool):
             try_first = config.try_first and bool(LOOKS_RE.search(goal))
+        if trial_off == "try_first":
+            try_first = False
         parts.append(
             Part(
                 name=name,
@@ -511,6 +688,7 @@ def parse_build_request(data: object, config: UltrabuildConfig) -> tuple[Build |
         branch=f"ultrabuild/{build_id}/main",
         merge_worktree=os.path.join(config.worktree_root, build_id, "_merge"),
         created_at=dt.datetime.now().isoformat(timespec="seconds"),
+        trial_off=str(trial_off),
     )
     for p in parts:
         p.branch = f"ultrabuild/{build_id}/part-{p.name}"
@@ -570,6 +748,77 @@ class UltrabuildEngine:
     def _lock(self, build_id: str) -> asyncio.Lock:
         return self._locks.setdefault(build_id, asyncio.Lock())
 
+    async def rearm(self) -> list[str]:
+        """After a restart: arm the timers of every running build again (timers live
+        only in memory), so a part a restart cut off is reminded, then stopped with an
+        alert, instead of sitting 'building' forever. With the pickup on, a part whose
+        session the restart killed goes on at once (:meth:`_pick_up`). Returns the
+        re-armed build ids."""
+        armed = []
+        for listed in await self.list_builds():
+            if listed.state != BuildState.RUNNING:
+                continue
+            if not self.config.pickup:
+                self._arm(listed)
+                self._arm_progress(listed)
+                armed.append(listed.id)
+                continue
+            async with self._lock(listed.id):
+                build = await self.load(listed.id)
+                if build is None or build.state != BuildState.RUNNING:
+                    continue
+                await self._pick_up(build)
+                await self._advance(build)  # saves and arms the timers
+            armed.append(build.id)
+            if not self._occupies(build):
+                await self._run_next()
+        return armed
+
+    async def _pick_up(self, build: Build) -> None:
+        """A part shown building or checking whose session no longer runs goes on in its
+        own worktree, the way a resume does, with no failed check counted. Nothing is
+        said to the owner (5 Dec: restarts go in the plan file and Jog only); a part that
+        cannot go on (its worktree is gone) stops with one Alerts line."""
+        running = getattr(self.bridge, "session_running", None)  # optional for other bridges
+        if running is None:
+            return
+        for part in build.parts:
+            if build.state != BuildState.RUNNING:
+                return
+            if part.state not in (PartState.BUILDING, PartState.CHECKING):
+                continue
+            thread = self._session_of(build, part)[0]
+            try:
+                if thread is not None and await running(thread):
+                    continue
+            except Exception:  # can't tell: leave it to the reminder timer
+                logger.warning("ultrabuild: could not check session %s", thread, exc_info=True)
+                continue
+            if not os.path.isdir(part.worktree):
+                await self._alert_once(
+                    build,
+                    f"pickup:{part.name}",
+                    f"**⚠️ {build.title}: {part.name} could not go on after the bot restarted**\n"
+                    "Its work folder is gone.\n"
+                    "The other parts keep going.\n"
+                    "Your planning chat is looking at it.",
+                )
+                await self._stop_part(
+                    build, part, "after a bot restart its worktree folder is gone", []
+                )
+                continue
+            self._event(build, f"{part.name}: picked up after a bot restart")
+            if part.state == PartState.BUILDING:
+                earlier = part.answer.removeprefix(PICKUP_NOTE).strip()  # the owner's, kept
+                note = f"{PICKUP_NOTE}\n{earlier}" if earlier else PICKUP_NOTE
+                await self._restart_part(build, part, note, new_round=False)
+                continue
+            self._spend(build)
+            self._mark(part)
+            if thread is None or not await self._message(thread, PICKUP_CHECK_PROMPT):
+                part.check_thread_id = None
+                part.state = PartState.BUILT  # _advance starts a fresh check
+
     def close(self) -> None:
         """Cancel the reminder timers (tests, shutdown)."""
         for handle in [*self._timers.values(), *self._progress_timers.values()]:
@@ -603,25 +852,45 @@ class UltrabuildEngine:
             except Exception as exc:  # git refuses: not a repo, unknown base, ...
                 return 400, {"error": f"could not set up the build branch: {exc}"}
             build.base = base_sha
+            ahead = await self._ahead_of(build)
+            if ahead is not None:
+                self._queue(build, ahead)
             await self._save(build)
             raw = await self.store.get(_INDEX_KEY)
             ids = (json.loads(raw) if raw else [])[-(MAX_INDEX - 1) :] + [build.id]
             await self.store.set(_INDEX_KEY, json.dumps(ids))
             if build.key:
                 await self.store.set(_DEDUPE_KEY.format(key=build.key), build.id)
+            if ahead is not None:  # still under the start lock: its turn cannot come yet
+                async with self._lock(build.id):
+                    await self._notice(
+                        build,
+                        f"**⏳ Build waiting in line: {build.title}**\n"
+                        f"{ahead.title} is building now.\n"
+                        "This one starts by itself when that one finishes.",
+                    )
+                    await self._advance(build)
+                return 201, {"status": "queued", "build": build.public()}
         async with self._lock(build.id):
-            n = len(build.parts)
-            limit = "no usage limit" if build.budget_runs is None else f"{build.budget_runs} runs"
-            await self._notice(
-                build,
-                f"**🏗️ Build started: {build.title}**\n"
-                f"{n} part{'s' if n != 1 else ''}, up to {build.max_parallel} at once.\n"
-                f"Each part is checked before it counts ({limit}).",
-            )
+            await self._notice(build, self._started_text(build))
             await self._advance(build)
         return 201, {"status": "started", "build": build.public()}
 
+    def _started_text(self, build: Build) -> str:
+        n = len(build.parts)
+        limit = "no usage limit" if build.budget_runs is None else f"{build.budget_runs} runs"
+        return (
+            f"**🏗️ Build started: {build.title}**\n"
+            f"{n} part{'s' if n != 1 else ''}, up to {build.max_parallel} at once.\n"
+            f"Each part is checked before it counts ({limit})."
+        )
+
     async def report(self, build_id: str, data: object) -> tuple[int, dict[str, Any]]:
+        status, payload = await self._report(build_id, data)
+        await self._next_if_free(payload)
+        return status, payload
+
+    async def _report(self, build_id: str, data: object) -> tuple[int, dict[str, Any]]:
         if not isinstance(data, dict):
             return 400, {"error": "body must be a JSON object"}
         async with self._lock(build_id):
@@ -655,12 +924,18 @@ class UltrabuildEngine:
             return status, payload
 
     async def resume(self, build_id: str, data: object) -> tuple[int, dict[str, Any]]:
+        status, payload = await self._resume(build_id, data)
+        await self._next_if_free(payload)
+        return status, payload
+
+    async def _resume(self, build_id: str, data: object) -> tuple[int, dict[str, Any]]:
         if not isinstance(data, dict):
             return 400, {"error": "body must be a JSON object"}
-        async with self._lock(build_id):
+        async with self._start_lock, self._lock(build_id):  # start lock first: admission
             build = await self.load(build_id)
             if build is None:
                 return 404, {"error": "no such build"}
+            had_slot = self._occupies(build)
             if "budget_runs" in data:
                 raw = data["budget_runs"]
                 budget = None if raw is None else _positive_int(raw)
@@ -684,7 +959,19 @@ class UltrabuildEngine:
                     return 409, {"error": "the build is at its usage budget; raise budget_runs"}
                 if build.state in (BuildState.PAUSED, BuildState.STUCK):
                     build.state = BuildState.RUNNING
-                await self._restart_part(build, part, note)
+                raw = data.get("note")
+                if self.config.long_notes and isinstance(raw, str):
+                    # Short notes go through as written (line breaks kept); long ones
+                    # are saved whole in the project and the part gets the file's path.
+                    if len(raw) > MAX_NOTE_CHARS:
+                        note = self._save_long_note(build, part, raw)
+                    else:
+                        note = raw if raw.strip() else ""
+                if await self._waits(build, had_slot):  # it goes on when its turn comes
+                    part.answer = note
+                    part.resume_queued = True
+                else:
+                    await self._restart_part(build, part, note)
                 self._unblock(build, part.name)
             elif build.final == "failed":  # fixed on the build branch: try the whole again
                 build.final = ""
@@ -695,6 +982,7 @@ class UltrabuildEngine:
                 build.state = BuildState.RUNNING
                 build.held = False
                 build.held_from = ""
+                await self._waits(build, had_slot)
             if build.state == BuildState.RUNNING:
                 build.alerted = [a for a in build.alerted if a not in ("paused", "stuck")]
             self._event(build, f"resumed{f' {name}' if name else ''}")
@@ -738,6 +1026,7 @@ class UltrabuildEngine:
                         logger.warning("ultrabuild: could not stop %s", thread_id, exc_info=True)
                 await self._advance(build)
                 held.append(build.title)
+        await self._run_next()  # a held build holds no slot (a queued one held stays put)
         return held
 
     async def go_on(self, project_dir: str | None) -> list[str]:
@@ -748,7 +1037,7 @@ class UltrabuildEngine:
         for listed in await self.list_builds():
             if want is not None and os.path.realpath(listed.project_dir) != want:
                 continue
-            async with self._lock(listed.id):
+            async with self._start_lock, self._lock(listed.id):
                 build = await self.load(listed.id)
                 if build is None or not build.held or build.state != BuildState.PAUSED:
                     continue
@@ -756,16 +1045,105 @@ class UltrabuildEngine:
                 build.state = build.held_from or BuildState.RUNNING
                 build.held_from = ""
                 self._event(build, "going on: the owner said go on")
-                for part in build.parts:
-                    if self._session_of(build, part)[0] is not None:
-                        self._mark(part)  # its silence clock starts again now
-                if build.final == "checking" and build.final_since:
-                    build.final_since = self.now().isoformat(timespec="seconds")
-                for thread_id in self._live_sessions(build):
-                    await self._message(thread_id, GO_ON_PROMPT)
+                if not await self._waits(build, had_slot=False):
+                    await self._wake_sessions(build)
                 await self._advance(build)
                 back.append(build.title)
+        await self._run_next()
         return back
+
+    async def _wake_sessions(self, build: Build) -> None:
+        """Tell each stopped session to carry on where it was."""
+        for part in build.parts:
+            if self._session_of(build, part)[0] is not None:
+                self._mark(part)  # its silence clock starts again now
+        if build.final == "checking" and build.final_since:
+            build.final_since = self.now().isoformat(timespec="seconds")
+        for thread_id in self._live_sessions(build):
+            await self._message(thread_id, GO_ON_PROMPT)
+
+    # -- one build at a time ---------------------------------------------
+
+    def _occupies(self, build: Build) -> bool:
+        """The build holds the one build slot: running, or paused at its budget with
+        sessions still working. A build the owner stopped (held) holds none."""
+        if build.state == BuildState.RUNNING:
+            return True
+        return (
+            build.state == BuildState.PAUSED and not build.held and bool(self._live_sessions(build))
+        )
+
+    async def _ahead_of(self, build: Build) -> Build | None:
+        """The other build holding the slot, when *build* would take it (flag on)."""
+        if not self.config.one_at_a_time or not self._occupies(build):
+            return None
+        for other in await self.list_builds():
+            if other.id != build.id and self._occupies(other):
+                return other
+        return None
+
+    def _queue(self, build: Build, ahead: Build) -> None:
+        build.state = BuildState.QUEUED
+        build.queued_at = self._stamp()
+        self._event(build, f"waiting in line: {ahead.title} is building")
+
+    async def _waits(self, build: Build, had_slot: bool) -> bool:
+        """After a resume or go on: True when *build* waits its turn (it is queued, or
+        it newly takes the slot while another build holds it). Caller has the start lock."""
+        if build.state == BuildState.QUEUED:
+            return True
+        if had_slot:
+            return False
+        ahead = await self._ahead_of(build)
+        if ahead is None:
+            return False
+        self._queue(build, ahead)
+        return True
+
+    async def _next_if_free(self, payload: dict[str, Any]) -> None:
+        """A build that stopped running (finished, stuck, paused) lets the next one start."""
+        state = (payload.get("build") or {}).get("state")
+        if self.config.one_at_a_time and state and state != BuildState.RUNNING:
+            await self._run_next()
+
+    async def _run_next(self) -> None:
+        """No build holds the slot: start the one waiting longest in line."""
+        if not self.config.one_at_a_time:
+            return
+        async with self._start_lock:
+            builds = await self.list_builds()  # newest first
+            if any(self._occupies(b) for b in builds):
+                return
+            line = sorted(
+                (
+                    (b.queued_at, -i, b.id)
+                    for i, b in enumerate(builds)
+                    if b.state == BuildState.QUEUED
+                ),
+            )
+            for _, _, build_id in line:
+                async with self._lock(build_id):
+                    build = await self.load(build_id)
+                    if build is None or build.state != BuildState.QUEUED:
+                        continue
+                    await self._take_turn(build)
+                    if self._occupies(build):
+                        return
+
+    async def _take_turn(self, build: Build) -> None:
+        """A queued build's turn: it starts, or goes on where it was."""
+        never_ran = build.runs_used == 0
+        build.state = BuildState.RUNNING
+        build.queued_at = ""
+        self._event(build, "its turn: the build before it is done")
+        await self._wake_sessions(build)  # sessions the owner stopped before it went in line
+        for part in build.parts:
+            if part.resume_queued and part.state == PartState.STOPPED:
+                part.resume_queued = False
+                await self._restart_part(build, part, part.answer)
+        if never_ran:
+            await self._notice(build, self._started_text(build))
+        await self._advance(build)
 
     async def check_timeouts(self, build_id: str) -> None:
         """Remind a silent session once; stop its part after a second silent stretch."""
@@ -802,7 +1180,42 @@ class UltrabuildEngine:
                     await self._stop_part(build, part, "its session could not be reached", [])
             if build.state == BuildState.RUNNING:
                 await self._final_timeout(build, now, remind, stop, stop_minutes)
+            if build.state == BuildState.RUNNING:
+                await self._held_up(build, now)
             await self._advance(build)
+        if not self._occupies(build):
+            await self._run_next()
+
+    def _held_up_due(self, build: Build) -> dt.datetime | None:
+        """When the slowest unfinished part reaches the held-up mark (None: nothing to wake)."""
+        if not self.config.held_up or "held_up" in build.alerted:
+            return None
+        if not any(p.state == PartState.MERGED for p in build.parts):
+            return None
+        starts = [
+            dt.datetime.fromisoformat(p.started_at)
+            for p in build.parts
+            if p.started_at and p.state not in (PartState.MERGED, PartState.STOPPED)
+        ]
+        return min(starts) + dt.timedelta(minutes=HELD_UP_MINUTES) if starts else None
+
+    async def _held_up(self, build: Build, now: dt.datetime) -> None:
+        """Wake the planning chat once: merge the merged parts into main now (q483 D)."""
+        due = self._held_up_due(build)
+        if due is None or now < due:
+            return
+        mark = dt.timedelta(minutes=HELD_UP_MINUTES)
+        slow = [
+            p.name
+            for p in build.parts
+            if p.started_at
+            and p.state not in (PartState.MERGED, PartState.STOPPED)
+            and now - dt.datetime.fromisoformat(p.started_at) >= mark
+        ]
+        merged = [p.name for p in build.parts if p.state == PartState.MERGED]
+        build.alerted.append("held_up")
+        self._event(build, f"held up by {', '.join(slow)}: planning merges the rest early")
+        await self._wake_planning(build, held_up_prompt(build, slow, merged))
 
     async def _final_timeout(
         self,
@@ -909,6 +1322,7 @@ class UltrabuildEngine:
             part.proof = proof
             part.note = findings
             self._event(build, f"{part.name} passed its check")
+            await self._build_news(build, f"✅ {build.title}: {part.name} passed its check.")
             await self._close(part.check_thread_id, f"Checked {part.name}: pass. {proof}")
             await self._close(part.thread_id, f"{part.name} built and passed its check.")
             return 200, {"status": "passed"}
@@ -917,12 +1331,26 @@ class UltrabuildEngine:
         if not findings:
             return 400, {"error": "a fail needs findings: what does not work yet"}
         part.rounds += 1
+        part.failed_checks += 1
         build.fix_rounds += 1
         part.note = findings
         part.since = ""
         await self._close(part.check_thread_id, f"Checked {part.name}: fail. {findings}")
         part.check_thread_id = None
-        if part.rounds >= self.config.max_check_rounds:
+        if self.config.two_strikes:
+            strikes = part.failed_checks
+            if strikes == 2 or strikes >= 4:
+                strike = "redesign" if strikes == 2 else "ask"
+                part.fresh_start = strike == "redesign"
+                await self._stop_part(
+                    build,
+                    part,
+                    f"failed its check {strikes} times; last findings: {findings}",
+                    [],
+                    strike=strike,
+                )
+                return 200, {"status": "stopped"}
+        elif part.rounds >= self.config.max_check_rounds:
             await self._stop_part(
                 build, part, f"failed its check {part.rounds} times; last findings: {findings}", []
             )
@@ -1083,7 +1511,7 @@ class UltrabuildEngine:
                 part,
                 kind="build",
                 prompt=builder_prompt(
-                    build, part, self._report_url(build), lessons=self._lessons()
+                    build, part, self._report_url(build), lessons=self._lessons(build)
                 ),
                 working_dir=part.worktree,
                 checker=False,
@@ -1107,7 +1535,9 @@ class UltrabuildEngine:
             build,
             part,
             kind="check",
-            prompt=checker_prompt(build, part, self._report_url(build)),
+            prompt=checker_prompt(
+                build, part, self._report_url(build), lessons=self._lessons(build)
+            ),
             working_dir=part.worktree,
             checker=True,
         )
@@ -1123,12 +1553,34 @@ class UltrabuildEngine:
         if not await self._message(part.thread_id, fix_prompt(build, part)):
             await self._stop_part(build, part, "its session could not be reached for fixes", [])
 
-    async def _restart_part(self, build: Build, part: Part, note: str) -> None:
-        """A stopped part goes again after the owner answered its cards."""
+    def _save_long_note(self, build: Build, part: Part, raw: str) -> str:
+        """Save a note too long to send whole; return a short note pointing at it."""
+        folder = Path(build.project_dir) / "design" / "ultrabuild" / build.id
+        folder.mkdir(parents=True, exist_ok=True)
+        n = 1
+        while (path := folder / f"{part.name}-note-{n}.md").exists():
+            n += 1
+        path.write_text(raw, encoding="utf-8")
+        self._event(build, f"{part.name}: long note saved as {path.name}")
+        return (
+            f"The note was {len(raw)} characters, too long to send, so it is saved whole in "
+            f"{path} . Read all of that file first and follow it; it is the note."
+        )
+
+    async def _restart_part(
+        self, build: Build, part: Part, note: str, *, new_round: bool = True
+    ) -> None:
+        """A stopped part goes again after the owner answered its cards (its check rounds
+        start over), or a part a restart cut off goes on (``new_round=False``)."""
         part.surprise_cards = []
-        part.rounds = 0
+        if new_round:
+            part.rounds = 0
         part.answer = note
         part.check_thread_id = None
+        if part.fresh_start:  # redesigned: a fresh builder session in the same worktree
+            part.fresh_start = False
+            await self._close(part.thread_id, f"{part.name} starts again fresh, redesigned.")
+            part.thread_id = None
         if part.merge_token:  # stopped while merging: merge again
             part.merge_thread_id = None
             part.merge_token = ""
@@ -1145,7 +1597,16 @@ class UltrabuildEngine:
             part.thread_id = None
             part.state = PartState.WAITING  # start a fresh session in its worktree
 
-    async def _stop_part(self, build: Build, part: Part, reason: str, cards: list[str]) -> None:
+    async def _stop_part(
+        self, build: Build, part: Part, reason: str, cards: list[str], *, strike: str = ""
+    ) -> None:
+        # The kind of problem, for one Alerts ping per part and kind (not per wording).
+        if part.state == PartState.MERGING:
+            kind = "merge"
+        elif reason.strip().lower().startswith("impossible"):
+            kind = "impossible"
+        else:
+            kind = "question"
         part.state = PartState.STOPPED
         part.since = ""
         part.ended_at = self._stamp()
@@ -1161,16 +1622,18 @@ class UltrabuildEngine:
             await self._close(part.merge_thread_id, f"merge of {part.name} stopped: {reason[:200]}")
         # The owner, 5 Dec: build messages only when a part needs them (or passes, or the build
         # finishes). A stop with no question for them is fixed by the planning chat quietly.
-        if cards:
-            await self._alert(
+        if cards:  # one ping per part and kind, however often (and in what words) it asks
+            await self._alert_once(
                 build,
+                f"ask:{part.name}:{kind}",
                 f"**⚠️ {build.title}: {part.name} needs your answer**\n"
                 f"Why: {reason[:200]}\n"
+                f"Waiting on your answers for: {part.name}.\n"
                 f"{also}"
                 "The other parts keep going.\n"
                 "Your planning chat asks you there.",
             )
-        await self._wake_planning(build, stopped_prompt(build, part))
+        await self._wake_planning(build, stopped_prompt(build, part, strike=strike))
 
     def _block_dependants(self, build: Build, root: Part) -> list[str]:
         """Stop every waiting part that needs ``root`` (directly or further down)."""
@@ -1201,6 +1664,8 @@ class UltrabuildEngine:
 
     def _final_due(self, build: Build) -> bool:
         need = self.config.final_try_parts
+        if self._skips(build, "final"):
+            return False
         return need > 0 and len(build.parts) >= need and build.final != "passed"
 
     async def _final_step(self, build: Build) -> None:
@@ -1209,12 +1674,10 @@ class UltrabuildEngine:
             return
         if build.final == "failed":
             build.state = BuildState.STUCK
-            if await self._alert_once(
-                build,
-                "final_failed",
-                f"🛑 Build {build.title}: the whole-thing try failed "
-                f"({build.final_note[:200]}). All parts are merged; it needs a fix first.",
-            ):
+            # A fixable failure: the planning chat fixes it, no Alerts ping (q427 A).
+            if "final_failed" not in build.alerted:
+                build.alerted.append("final_failed")
+                self._event(build, f"whole try needs a fix: {build.final_note[:120]}")
                 await self._wake_planning(build, final_failed_prompt(build))
             return
         if not self._spend(build):
@@ -1231,6 +1694,7 @@ class UltrabuildEngine:
                 working_dir=build.merge_worktree,
                 backend=self.config.checker_backend,
                 model=self.config.checker_model,
+                effort=self.config.checker_effort,
             )
         except Exception as exc:
             logger.warning("ultrabuild: could not start the whole try for %s", build.id)
@@ -1253,15 +1717,25 @@ class UltrabuildEngine:
             build.state = BuildState.FINISHED
             build.finished_at = self.now().isoformat(timespec="seconds")
             self._event(build, "finished")
-            await self._alert_once(
-                build,
-                "finished",
+            done = (
                 f"**✅ Build finished: {build.title}**\n"
                 f"All {total} parts are built and checked.\n"
-                "Your planning chat puts it together now.",
+                "Your planning chat puts it together now."
             )
+            if "finished" not in build.alerted:
+                build.alerted.append("finished")
+                pinged = await self._alert(build, done)  # False: it went to the planning chat
+                if self._has_builds_channel():  # #builds and the planning chat hear it too
+                    await self._build_news(build, done)
+                    if pinged:
+                        await self._notice(build, done)
             await self._wake_planning(
-                build, finished_prompt(build, lessons_cmd=self._lessons_cmd())
+                build,
+                finished_prompt(
+                    build,
+                    lessons_cmd=self._lessons_cmd(build),
+                    numbers=await self._numbers(build),
+                ),
             )
         elif build.state == BuildState.PAUSED and not build.held:
             if await self._alert_once(
@@ -1285,7 +1759,10 @@ class UltrabuildEngine:
                     p.name for p in build.parts if p.state == PartState.STOPPED and p.surprise_cards
                 ]
                 self._event(build, "stuck")
-                if asks:  # never "waiting on your answers" when nothing asks them anything
+                # Never "waiting on your answers" when nothing asks them anything, nor a
+                # second ping for a question each part already pinged about (q427 A).
+                pinged = {a.split(":")[1] for a in build.alerted if a.startswith("ask:")}
+                if set(asks) - pinged:
                     await self._alert_once(
                         build,
                         "stuck",
@@ -1294,7 +1771,7 @@ class UltrabuildEngine:
                         f"Waiting on your answers for: {', '.join(asks)}.",
                     )
         try:
-            await self.bridge.set_jog(build.planning_thread_id, self.jog_line(build))
+            await self.bridge.set_jog(await self._planning(build), self.jog_line(build))
         except Exception:
             logger.warning("ultrabuild: Jog update failed for build %s", build.id, exc_info=True)
         await self._show_progress(build)
@@ -1328,6 +1805,11 @@ class UltrabuildEngine:
         ) and self._budget_left(build)
 
     def jog_line(self, build: Build) -> str:
+        line = self._jog_words(build)
+        dot = build_dot(build) if self.config.jog_dots else ""
+        return f"{dot} {line}" if dot else line
+
+    def _jog_words(self, build: Build) -> str:
         c = build.counts()
         total = len(build.parts)
         done = c.get(PartState.MERGED, 0)
@@ -1337,6 +1819,11 @@ class UltrabuildEngine:
             return f"Build {build.title} stopped by you, work kept: {done} of {total} parts done."
         if build.state == BuildState.PAUSED:
             return f"Build {build.title} paused at its usage limit: {done} of {total} parts done."
+        if build.state == BuildState.QUEUED:
+            return (
+                f"Build {build.title} waiting in line: it starts by itself when the build "
+                f"before it finishes ({done} of {total} parts done)."
+            )
         if build.final == "checking":
             return f"Build {build.title} building: all {total} parts done, trying the whole thing."
         if build.final == "failed":
@@ -1411,6 +1898,9 @@ class UltrabuildEngine:
                 dt.datetime.fromisoformat(build.final_since)
                 + (stop if build.final_nudged else remind)
             )
+        held = self._held_up_due(build)
+        if held is not None:
+            dues.append(held)
         if not dues:
             return
         due = min(dues)
@@ -1446,12 +1936,21 @@ class UltrabuildEngine:
                 working_dir=working_dir,
                 backend=self.config.checker_backend if checker else self.config.builder_backend,
                 model=self.config.checker_model if checker else self.config.builder_model,
+                effort=self._effort(kind, checker=checker),
             )
         except Exception as exc:
             logger.warning("ultrabuild: could not start %s session for %s", kind, part.name)
             build.runs_used = max(0, build.runs_used - 1)
             await self._stop_part(build, part, f"could not start its {kind} session: {exc}", [])
             return None
+
+    def _effort(self, kind: str, *, checker: bool) -> str:
+        """This role's thinking level ("" = the CLI's own default)."""
+        if checker:
+            return self.config.checker_effort
+        if kind == "merge":
+            return self.config.merge_effort
+        return self.config.builder_effort
 
     async def _message(self, thread_id: int, prompt: str) -> bool:
         try:
@@ -1482,14 +1981,26 @@ class UltrabuildEngine:
         except Exception:
             logger.warning("ultrabuild: could not close thread %s", thread_id, exc_info=True)
 
+    async def _planning(self, build: Build) -> int:
+        """Where the planning chat is now: its newest open part (newest chat on and a
+        bridge that can tell), else the thread the build started from."""
+        find = getattr(self.bridge, "newest_chat", None)  # optional for other bridges
+        if not self.config.newest_chat or find is None:
+            return build.planning_thread_id
+        try:
+            return int(await find(build.planning_thread_id, build.project_dir))
+        except Exception:
+            logger.warning("ultrabuild: newest chat lookup failed for %s", build.id)
+            return build.planning_thread_id
+
     async def _notice(self, build: Build, text: str) -> None:
         try:
-            await self.bridge.notice(build.planning_thread_id, text)
+            await self.bridge.notice(await self._planning(build), text)
         except Exception:
             logger.warning("ultrabuild: notice failed for build %s", build.id, exc_info=True)
 
     async def _wake_planning(self, build: Build, prompt: str) -> None:
-        if not await self._message(build.planning_thread_id, prompt):
+        if not await self._message(await self._planning(build), prompt):
             await self._notice(build, prompt[:1500])
 
     async def _alert_once(self, build: Build, key: str, text: str) -> bool:
@@ -1500,7 +2011,8 @@ class UltrabuildEngine:
         await self._alert(build, text)
         return True
 
-    async def _alert(self, build: Build, text: str) -> None:
+    async def _alert(self, build: Build, text: str) -> bool:
+        """Ping the Alerts channel; True when it went there (else the planning chat)."""
         try:
             sent = await self.bridge.alert(text, user_id=build.user_id)
         except Exception:
@@ -1508,6 +2020,22 @@ class UltrabuildEngine:
             sent = False
         if not sent:  # no Alerts channel: the planning thread still hears it
             await self._notice(build, text)
+        return sent
+
+    def _has_builds_channel(self) -> bool:
+        return self.config.builds_channel_id is not None and hasattr(self.bridge, "builds_post")
+
+    async def _build_news(self, build: Build, text: str) -> None:
+        """Build news (a part passed, the build finished): the #builds channel when it
+        is set, else the planning chat as before."""
+        post = getattr(self.bridge, "builds_post", None)  # optional for other bridges
+        if self.config.builds_channel_id is not None and post is not None:
+            try:
+                if await post(text):
+                    return
+            except Exception:
+                logger.warning("ultrabuild: #builds post failed for build %s", build.id)
+        await self._notice(build, text)
 
     def _event(self, build: Build, text: str) -> None:
         stamp = self.now().strftime("%H:%M")
@@ -1516,9 +2044,9 @@ class UltrabuildEngine:
     def _lessons_path(self) -> Path:
         return Path(self.config.lessons_file) if self.config.lessons_file else LESSONS_FILE
 
-    def _lessons(self) -> list[str]:
+    def _lessons(self, build: Build) -> list[str]:
         """The lessons builders read, when lessons are on (an unreadable file: none)."""
-        if not self.config.lessons:
+        if not self.config.lessons or self._skips(build, "lessons"):
             return []
         try:
             return active_lessons(self._lessons_path())
@@ -1526,12 +2054,41 @@ class UltrabuildEngine:
             logger.warning("ultrabuild: lessons file unreadable", exc_info=True)
             return []
 
-    def _lessons_cmd(self) -> str:
-        if not self.config.lessons:
+    def _lessons_cmd(self, build: Build) -> str:
+        if not self.config.lessons or self._skips(build, "lessons"):
             return ""
         script = Path(__file__).resolve().parents[1] / "scripts" / "ultrabuild_lessons.py"
         return (
             f"python3 {shlex.quote(str(script))} --lessons {shlex.quote(str(self._lessons_path()))}"
+        )
+
+    def _skips(self, build: Build, step: str) -> bool:
+        """This build is a step trial that skips ``step`` (step trials on)."""
+        return self.config.step_trials and build.trial_off == step
+
+    async def _numbers(self, build: Build) -> str:
+        """Step-trial numbers for the finished prompt: this build next to the previous one."""
+        if not self.config.step_trials:
+            return ""
+        done = [
+            other
+            for other in await self.list_builds()
+            if other.id != build.id
+            and other.project_dir == build.project_dir
+            and other.state == BuildState.FINISHED
+        ]
+        prev: dict[str, Any] = {}
+        if done:  # the most recently finished one, not the most recently started
+            last = max(done, key=lambda b: b.finished_at)
+            raw = await self.store.get(_BUILD_KEY.format(build_id=last.id))
+            prev = json.loads(raw) if raw else {}
+        skipped = f"skipped {build.trial_off}" if build.trial_off else "skipped no step"
+        return (
+            f"Step trial: this build {skipped}.\n"
+            f"This build: {_numbers_line(step_numbers(asdict(build)))}\n"
+            f"Previous build of this project ({prev.get('title') or 'none'}): "
+            f"{_numbers_line(step_numbers(prev))}\n"
+            "Record in the project's notes which steps help (the skipped step, these numbers).\n"
         )
 
     @staticmethod

@@ -46,11 +46,16 @@ class TestParseAnswers:
             ("102 A and C", [Answer("q102", ("A", "C"))]),
             ("102 A+C, 103 D", [Answer("q102", ("A", "C")), Answer("q103", ("D",))]),
             ("card 12: b", [Answer("q12", ("B",))]),
-            ("372 A, 372 B", [Answer("q372", ("B",))]),
+            ("372 A, 372 A", [Answer("q372", ("A",))]),
         ],
     )
     def test_answers(self, text: str, want: list[Answer]) -> None:
         assert parse_answers(text) == want
+
+    @pytest.mark.parametrize("text", ["372 A, 372 B", "372 A, 340 B, 372 C", "q54 b and q54 a"])
+    def test_one_card_with_two_different_answers_is_no_answer(self, text: str) -> None:
+        """7 Dec 2026: nobody can tell which he meant, so nothing is saved; the chat asks."""
+        assert parse_answers(text) is None
 
     @pytest.mark.parametrize(
         "text",

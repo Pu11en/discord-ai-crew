@@ -425,7 +425,11 @@ _HIDDEN_NOTE = """\
 Name them in plain words, and keep the Deck note saying which helpers are \
 working and for how long.)"""
 
-_NO_CLOSE_ON_DONE = 'Close only when the person asks (see "Closing this session").'
+_NO_CLOSE_ON_DONE = (
+    'Close as "Closing this session" says: when the person asks, or when this one '
+    "job is done and you have handed what it learned to the main session; if they "
+    "may still reply, leave it open."
+)
 
 
 def build_parent_hint(

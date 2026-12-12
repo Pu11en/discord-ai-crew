@@ -24,6 +24,7 @@ from ..category_scope import category_allowed
 from ..command_surface import CommandSurface, InvocationPlace, SurfaceLocation
 from ..discord_ui.session_actions import SessionActionsView
 from ..session_lifecycle import CloseAuthorization, SessionLifecycleService, close_outcome_text
+from .claude_chat import rewind_refusal
 from .session_manage import context_embed
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,10 @@ class ChatSessionActions:
         if bound is None:
             return
         thread, record = bound
+        refusal = rewind_refusal(record)
+        if refusal is not None:
+            await _say(interaction, refusal)
+            return
         view = self.cog.chat.rewind_view(thread.id, record)
         if view is None:
             await self.cog.chat.clear_thread(thread.id)

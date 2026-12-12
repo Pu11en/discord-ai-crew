@@ -130,6 +130,40 @@ class BridgeComponents:
         api_server.session_repo = self.session_repo
 
 
+def _wire_deck_refused_alert(bot: Bot) -> None:
+    """A card the Deck refuses: one plain line in Alerts (``CCDB_DECK_REFUSED_ALERT``).
+
+    The Deck writer may run in a worker thread, so the post is handed to the bot's
+    loop; ``CCDB_DECK_REFUSED_ALERT`` itself is read when a card is refused.
+    """
+    import asyncio
+
+    from . import deck_cards
+    from .hidden_helpers import post_plain
+
+    raw = os.getenv("CCDB_ALERTS_CHANNEL_ID", "").strip()
+    if not raw.isdigit():
+        return
+    channel_id = int(raw)
+    loop = asyncio.get_running_loop()
+    running: set[asyncio.Task[None]] = set()
+
+    def done(task: asyncio.Task[None]) -> None:
+        running.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("refused-card alert not posted", exc_info=task.exception())
+
+    def start(text: str) -> None:
+        task = loop.create_task(post_plain(bot, channel_id, text))
+        running.add(task)
+        task.add_done_callback(done)
+
+    def send(text: str) -> None:
+        loop.call_soon_threadsafe(start, text)
+
+    deck_cards.set_refused_alert(send)
+
+
 async def setup_bridge(
     bot: Bot,
     runner: SessionBackend,
@@ -582,6 +616,7 @@ async def setup_bridge(
         thread_member_ids=thread_member_ids,
         thread_member_exclude_category_ids=thread_member_exclude_category_ids,
         ask_repo=ask_repo,
+        usage_repo=usage_repo,
         lounge_repo=lounge_repo,
         resume_repo=resume_repo,
         settings_repo=settings_repo,
@@ -611,6 +646,9 @@ async def setup_bridge(
     # finalization and startup reconciliation. It archives; it never deletes.
     lifecycle = build_lifecycle_service(bot, chat_cog, session_repo, settings_repo)
     chat_cog.lifecycle = lifecycle
+    from .zero_card_close import configure as configure_zero_card_close
+
+    configure_zero_card_close(lifecycle)
     chat_cog.command_surface = command_surface  # makes /help location-aware
     surface_cog = SurfaceCommandsCog(
         bot,
@@ -809,6 +847,18 @@ async def setup_bridge(
         await bot.add_cog(scheduler_cog)
         logger.info("Registered SchedulerCog")
 
+    # --- Zero-card put-away sweep (CCDB_ZERO_CARD_CLOSE + CCDB_ZERO_CARD_IDLE_MINUTES) ---
+    # Every 15 minutes; a chat is put away only after that many quiet minutes.
+    from .zero_card_close import start_sweep as start_zero_card_sweep
+
+    start_zero_card_sweep(
+        bot,
+        store=settings_repo,
+        repo=session_repo,
+        running=lambda: set(chat_cog._active_runners),
+        task_repo=task_repo,
+    )
+
     # --- ContextLinksCog (optional — CONTEXT_LINKS_CONFIG or context_links.json) ---
     if context_links_config is None:
         context_links_config = os.getenv("CONTEXT_LINKS_CONFIG", "context_links.json")
@@ -891,6 +941,8 @@ async def setup_bridge(
         project_catalog=project_catalog,
         lifecycle=lifecycle,
     )
+
+    _wire_deck_refused_alert(bot)
 
     # Auto-wire repos to ApiServer and set runner.api_port if provided
     if api_server is not None:

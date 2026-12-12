@@ -23,6 +23,7 @@ from pathlib import Path
 from .api_provider import detect_api_provider
 from .child_env import STRIPPED_ENV_KEYS, strip_transport_credentials
 from .parser import parse_line
+from .proc_reap import RunGroup
 from .types import ImageData, MessageType, StreamEvent
 from .win_subprocess import NO_WINDOW
 
@@ -139,6 +140,9 @@ class ClaudeRunner:
         self._replayed = 0
         self._steered: list[str] = []
         self._process: asyncio.subprocess.Process | None = None
+        #: The process group reserved for this run: the CLI plus the helpers it
+        #: starts (its MCP servers). Ended with the run, see :meth:`kill`.
+        self._group: RunGroup | None = None
         #: True once this run was asked to stop (Stop button, a newer message, a
         #: compaction rerun): a cut-off request is then expected, not a failure.
         self.stop_requested = False
@@ -176,16 +180,23 @@ class ClaudeRunner:
         self._replayed = 0
         self._steered = []
 
-        self._process = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=stdin_mode,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            limit=10 * 1024 * 1024,
-            **NO_WINDOW,
-        )
+        # Reserved before the CLI exists, so a CLI that exits at once is covered too.
+        self._group = RunGroup.reserve()
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=stdin_mode,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                limit=10 * 1024 * 1024,
+                **NO_WINDOW,
+                **(self._group.spawn_options if self._group else {}),
+            )
+        except BaseException:
+            await self._end_group()
+            raise
 
         logger.info("Claude CLI started: pid=%s", self._process.pid)
 
@@ -344,15 +355,27 @@ class ClaudeRunner:
                 await self.kill()
 
     async def kill(self) -> None:
-        """Terminate the subprocess, force-killing if it doesn't stop in time."""
+        """Terminate the subprocess, force-killing if it doesn't stop in time.
+
+        Then end whatever the CLI started and left running (an MCP server that
+        never noticed its pipe closing), so no run leaves a process behind.
+        """
         self.stop_requested = True
-        if self._process and self._process.returncode is None:
-            self._process.terminate()
-            try:
-                await asyncio.wait_for(self._process.wait(), timeout=5)
-            except TimeoutError:
-                self._process.kill()
-                await self._process.wait()
+        try:
+            if self._process and self._process.returncode is None:
+                self._process.terminate()
+                try:
+                    await asyncio.wait_for(self._process.wait(), timeout=5)
+                except TimeoutError:
+                    self._process.kill()
+                    await self._process.wait()
+        finally:
+            await self._end_group()
+
+    async def _end_group(self) -> None:
+        group, self._group = self._group, None
+        if group is not None:
+            await group.end()
 
     def _build_args(self, prompt: str, session_id: str | None) -> list[str]:
         """Build command-line arguments for claude CLI.

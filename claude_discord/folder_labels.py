@@ -39,7 +39,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .voice_labels import SPOKEN_LABELS
+from .voice_labels import SPOKEN_LABELS, owned_labels
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,8 @@ _POOL = frozenset(SPOKEN_LABELS)
 
 
 def enabled() -> bool:
-    """Are folder words switched on for this instance?"""
-    return bool(os.environ.get(SEED_ENV, "").strip())
+    """Are folder words switched on for this instance? (A seed or an owned word.)"""
+    return bool(os.environ.get(SEED_ENV, "").strip()) or bool(owned_labels())
 
 
 def folder_name(working_dir: Any) -> str | None:
@@ -126,8 +126,12 @@ def _not_a_project(folder: str) -> bool:
 
 
 def seeded() -> dict[str, str]:
-    """The instance's seed map; unknown words and repeated words are skipped."""
-    words: dict[str, str] = {}
+    """The instance's seed map; unknown words and repeated words are skipped.
+
+    Owned words come first (``voice_labels.owned_labels``: Bellatrix is the
+    bellatrix folder's), so no seed line can give one to another folder.
+    """
+    words: dict[str, str] = owned_labels()
     for pair in os.environ.get(SEED_ENV, "").split(","):
         folder, sep, word = pair.partition("=")
         folder, word = folder.strip().lower(), word.strip().lower()

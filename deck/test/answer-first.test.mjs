@@ -118,3 +118,14 @@ test("answer first tab: listed first, ranked across projects, with crew words; a
     assert.equal((await srv.post("/send?p=answer-first", { actions: [{ q: `q1@${basename(sWest)}@${westKey}`, type: "thread", text: "x" }] })).status, 200);
   } finally { await srv.stop(); }
 });
+
+test("cards marked first: N go above everything, lowest N first (Casey, 9 Dec)", () => {
+  const now = new Date(2026, 11, 9, 12, 0);
+  const out = rankCards([
+    { id: "q1", project: "a", title: "Meeting with Tom on Dec 9 at 1 pm", options: [{}, {}] },
+    { id: "q2", project: "a", title: "Plain card", options: [{}, {}], first: 2 },
+    { id: "q3", project: "b", title: "Another", options: [{}, {}], first: 1, firstWhy: "Going live waits on this" },
+  ], now);
+  assert.deepEqual(out.map((q) => q.id), ["q3", "q2", "q1"]);
+  assert.equal(out[0].why, "Going live waits on this");
+});

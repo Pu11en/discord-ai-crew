@@ -133,6 +133,12 @@
   .mark.answered { color: var(--ok); } .mark.open, .mark.reopened { color: var(--accent); } .mark.staged { color: var(--stage); font-weight: 600; } .mark.pending { color: var(--stage); }
   .item.updated .t::after { content: "updated"; font-size: 10px; color: var(--stage); margin-left: 6px; letter-spacing: .06em; text-transform: uppercase; }
   nav .empty { padding: 20px; font-size: 13px; color: var(--ink-3); }
+  /* the owner, 9 Dec: their answer words, one plain line at the top of every Deck tab (q656 A); the easy cards in one
+     compact quick list above the big ones, each a title with my pick on one line under it (q655 E). */
+  nav .answer-words { margin: 4px 14px 6px; font-size: 12px; line-height: 1.45; color: var(--ink-2); } nav .answer-words .ph { color: var(--ink-3); }
+  nav .quick-list { padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
+  .item.quick { padding-top: 5px; padding-bottom: 5px; }
+  .item.quick .pick { grid-column: 2 / -1; font-size: 12px; line-height: 1.4; color: var(--accent); margin-top: 1px; }
 
   /* Visualize view: the list and card columns give way to the visual; the right panel becomes its feedback. */
   #visual { grid-row: 4; grid-column: 1 / 3; display: none; grid-template-rows: auto 1fr; min-height: 0; background: var(--panel); }
@@ -154,6 +160,7 @@
   .imp { display: inline-flex; align-items: center; gap: 8px; margin-top: 12px; padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid; }
   .imp b { font-weight: 600; letter-spacing: .06em; text-transform: uppercase; font-size: 11px; }
   .imp .why-l { color: var(--ink-2); }
+  .imp + .imp { margin-left: 6px; }
   .imp.careful { color: var(--careful); border-color: var(--careful-line); background: var(--careful-soft); }
   .imp.check { color: var(--check-ink); border-color: var(--stage-line); background: var(--stage-soft); }
   .imp.skim { color: var(--skim-ink); border-color: var(--rule); background: var(--bg); }
@@ -318,6 +325,26 @@
     .dot.working { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
     #finish.ready { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
   }
+
+  /* the owner, 11 Dec 2026: "remove the discussion on the right... the main question with all the screen,
+     bigger letters filling up the screen." No side panel on question cards; the card takes the full
+     width with big type. The visual view keeps its feedback panel. Undo: delete this block. */
+  body:not(.visualize) { grid-template-columns: 260px minmax(0, 1fr) 0; }
+  body:not(.visualize) aside { display: none; }
+  body:not(.visualize) main { grid-column: 2 / -1; padding: 40px 6vw 60px; }
+  body:not(.visualize) .card { max-width: none; }
+  body:not(.visualize) .card h2 { font-size: clamp(34px, 3.4vw, 56px); line-height: 1.12; }
+  body:not(.visualize) .card .body { font-size: clamp(18px, 1.35vw, 23px); max-width: 70ch; line-height: 1.55; }
+  body:not(.visualize) .opts { gap: 12px; margin-top: 30px; }
+  body:not(.visualize) .opt { padding: 18px 20px; font-size: clamp(17px, 1.25vw, 21px); }
+  body:not(.visualize) .opt .k { font-size: 26px; }
+  body:not(.visualize) .why { font-size: clamp(16px, 1.15vw, 19px); }
+  @media (max-width: 760px) {
+    body:not(.visualize) { grid-template-columns: minmax(0, 1fr); }
+    body:not(.visualize) main { grid-column: 1 / -1; padding: 20px 16px 28px; }
+    body:not(.visualize) .card h2 { font-size: 27px; }
+    body:not(.visualize) .card .body, body:not(.visualize) .opt { font-size: 17px; }
+  }
 </style>
 </head>
 <body>
@@ -382,7 +409,12 @@ const md = (s) => {
     links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${formatInline(label)}</a>`);
     return `\0LINK${links.length - 1}\0`;
   });
-  const formatted = formatInline(withLinks);
+  // Bare http(s) addresses become clickable too (The owner, 12 Dec: "make the links be hyperlinks").
+  const withBare = withLinks.replace(/(^|[\s(])(https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"])/g, (m, pre, url) => {
+    links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+    return `${pre}\0LINK${links.length - 1}\0`;
+  });
+  const formatted = formatInline(withBare);
   return formatted
     .replace(/\0LINK(\d+)\0/g, (m, n) => links[Number(n)] ?? m)
     .replace(/\0CODE(\d+)\0/g, (m, n) => codes[Number(n)] ?? m);
@@ -442,8 +474,42 @@ function foldDone(all, isDone) {
 }
 function doneLabel(n) { return `Done (${n})`; }
 // ---- done-list END ----
+// ---- quick-list BEGIN ----
+// the owner, 9 Dec (q655 E): on a project tab the easy open cards (Skim, and info cards whose only choice is
+// "Got it") come first in one quick list, each a title with my pick on one line under it, so he can talk through them in
+// one breath; the big ones stay below as before. Cards marked "first": N stay above everything, in the Answer
+// first tab's own order (answer-first.mjs). q656 A: one line of their answer words at the top of every tab.
+// q653 A: an answer he is only trying for now (the card marked trying: true) shows a small "Trying" tag.
+const ANSWER_WORDS = "Say: <number> yes · <number>, <bold word> · yes except <numbers> · explain / show me / skip / your call <number> · add trying to try it";
+const answerWordsHtml = () => `<div class="answer-words">${esc(ANSWER_WORDS).replace(/&lt;[^&]+?&gt;/g, (m) => `<span class="ph">${m}</span>`)}</div>`;
+// Same rule as the server's isInfo (server.mjs) and the Answer first ranking's isFact / idNum.
+const isInfoCard = (q) => Array.isArray(q.options) && q.options.length === 1 && !!q.options[0] && typeof q.options[0].text === "string"
+  && q.options[0].text.trim().replace(/[.!]+$/, "").trim().toLowerCase() === "got it";
+const isQuickCard = (q) => q.level === "skim" || isInfoCard(q);
+const isFirstCard = (q) => Number.isFinite(q.first);
+const isFactCard = (q) => q.level === "skim" || !Array.isArray(q.options) || q.options.length <= 1;
+const cardNum = (q) => { const m = /(\d+)/.exec(String(q.label ?? q.id)); return m ? Number(m[1]) : Infinity; };
+// open: the tab's open cards. Returns the cards marked first (lowest N first) and the quick ones (lowest number first).
+function splitQuick(open) {
+  const first = open.filter(isFirstCard).sort((a, b) => a.first - b.first || isFactCard(a) - isFactCard(b) || cardNum(a) - cardNum(b));
+  const quick = open.filter((q) => !isFirstCard(q) && isQuickCard(q)).sort((a, b) => cardNum(a) - cardNum(b));
+  return { first, quick };
+}
+// My pick on a quick-list line: the recommended letter and its words (an info card just says "Got it").
+function pickHtml(q) {
+  const rec = q.rec || {}, opts = Array.isArray(q.options) ? q.options : [];
+  if (isInfoCard(q)) return `<span class="pick">${md(opts[0].text)}</span>`;
+  const keys = Array.isArray(rec.options) ? rec.options : rec.option ? [rec.option] : [];
+  const o = keys.length === 1 ? opts.find((x) => x && x.k === keys[0]) : null;
+  if (keys.length) return `<span class="pick">My pick: ${esc(keys.join(" + "))}${o && o.text ? " · " + md(o.text) : ""}</span>`;
+  return typeof rec.text === "string" && rec.text.trim() ? `<span class="pick">My pick: ${md(rec.text)}</span>` : "";
+}
+// The bot saves "627 A, trying" by marking the card itself (trying: true, come_back: <date>); answer.trying counts too.
+const tryingTag = (q) => (q.trying === true || (q.answer && q.answer.trying === true) ? `<div class="imp check trying"><b>Trying</b></div>` : "");
+// ---- quick-list END ----
 const firstOpen = () => {
   if (S && S.ranked) return qs().find(isOpen) || null; // Answer first: the top of the ranked list
+  if (DECK) { const { first, quick } = splitQuick(qs().filter(isOpen)); if (first.length || quick.length) return first[0] || quick[0]; } // the top of the list (q655 E)
   const all = rounds();
   return all.find(([r, , s]) => isCurrent(r, s))?.[1].find(isOpen) || all.flatMap(([, list]) => list).find(isOpen) || qs()[qs().length - 1] || null;
 };
@@ -454,7 +520,10 @@ const firstOpen = () => {
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 const linkWorksHere = (u) => { try { const h = new URL(u).hostname; return !LOCAL_HOSTS.includes(h) || LOCAL_HOSTS.includes(location.hostname); } catch { return false; } };
 function pictureHtml(q) {
-  const img = `<img class="q-image" alt="Picture for ${esc(lab(q))}" src="${esc(withToken("/image/" + encodeURIComponent(q.image)))}" onerror="this.hidden=true">`;
+  const src = esc(withToken("/image/" + encodeURIComponent(q.image)));
+  // A video plays right in the card (The owner, 12 Dec): no hunting for files.
+  if (/\.(mp4|webm)$/i.test(q.image)) return `<video class="q-image" controls playsinline preload="metadata" src="${src}"></video>`;
+  const img = `<img class="q-image" alt="Picture for ${esc(lab(q))}" src="${src}" onerror="this.hidden=true">`;
   return q.imageLink && linkWorksHere(q.imageLink)
     ? `<a class="q-image-link" href="${esc(openableLink(q.imageLink))}" target="_blank" rel="noopener" title="Open on the drawing board">${img}</a>` : img;
 }
@@ -957,6 +1026,7 @@ function renderStatus() {
 function renderNav() {
   const nav = $("nav"); nav.innerHTML = "";
   if (!S) return;
+  if (DECK) nav.insertAdjacentHTML("beforeend", answerWordsHtml()); // q656 A: their answer words, top of every tab
   if (S.note) {
     // the owner (4 Dec): line breaks and **bold** so the note reads at a glance. Escaped first; only <b> is added.
     const n = document.createElement("div"); n.className = "note";
@@ -973,12 +1043,22 @@ function renderNav() {
   // the owner: answered and set-aside questions fold into one "Done" group at the bottom, so the
   // list shows only what still needs him. The group opens on tap, or when one of its cards is selected.
   const isDone = (q) => (q.status === "answered" || q.status === "deferred") && !local.staged[q.id];
-  const { groups, done } = foldDone(all, isDone); // newest round first
+  // q655 E: on a Deck tab the cards marked first, then the easy ones (one quick-list block), lift out of
+  // their rounds to the top; the rest stay in their rounds below as before.
+  const { first, quick } = DECK ? splitQuick(qs().filter(isOpen)) : { first: [], quick: [] };
+  const lifted = new Set([...first, ...quick]);
+  const { groups, done } = foldDone(lifted.size ? all.map(([r, list, s]) => [r, list.filter((q) => !lifted.has(q)), s]) : all, isDone); // newest round first
   if (done.length) groups.push(["done", done]);
+  if (quick.length) groups.unshift(["quick", quick]);
+  if (first.length) groups.unshift(["first", first]);
   for (const [r, list, s] of groups) {
-    const cur = r !== "done" && isCurrent(r, s);
+    const cur = typeof r === "number" && isCurrent(r, s);
     const h = document.createElement("div"); h.className = "round" + (cur ? " current" : "");
-    if (r === "done") {
+    let into = nav;
+    if (r === "first" || r === "quick") {
+      if (r === "quick") { into = document.createElement("div"); into.className = "quick-list"; nav.appendChild(into); }
+      h.innerHTML = `<span>${r === "first" ? "Most important" : "Quick list"}</span><span>${list.length}</span>`; into.appendChild(h);
+    } else if (r === "done") {
       h.innerHTML = `<span>${local.showDone ? "▾" : "▸"} ${doneLabel(list.length)}</span>`;
       h.classList.add("done-row"); h.title = "Answered or set aside · tap to " + (local.showDone ? "fold" : "open");
       h.style.cursor = "pointer"; h.tabIndex = 0; h.setAttribute("role", "button"); h.setAttribute("aria-expanded", local.showDone ? "true" : "false");
@@ -994,7 +1074,7 @@ function renderNav() {
     for (const q of list) {
       const s = local.staged[q.id];
       const el = document.createElement("div");
-      el.className = "item" + (q.id === selected ? " selected" : "") + (q.updated ? " updated" : "");
+      el.className = "item" + (r === "quick" ? " quick" : "") + (q.id === selected ? " selected" : "") + (q.updated ? " updated" : "");
       el.dataset.q = q.id;
       const lv = levelOf(q);
       if (lv) el.title = LEVEL_NAMES[lv] + (q.levelReason ? " · " + q.levelReason : "");
@@ -1002,9 +1082,11 @@ function renderNav() {
       const mark = s ? `<span class="mark staged">staged</span>`
         : pendingActions(q.id).some((a) => a.type !== "explore") ? `<span class="mark pending"><span class="spin"></span>sent</span>`
         : `<span class="mark ${esc(q.status)}">${q.status === "answered" ? CHECK + esc(keyLabel(q.answer) || "text") : esc(q.status)}</span>`;
-      el.innerHTML = `<span class="id">${esc(lab(q))}</span><span class="t">${esc(q.title)}</span>${mark}${word}`;
+      // A quick-list line: title, my pick under it. Every card there is open, so a plain "open" mark is left off.
+      const plainOpen = r === "quick" && !s && q.status === "open" && !pendingActions(q.id).some((a) => a.type !== "explore");
+      el.innerHTML = `<span class="id">${esc(lab(q))}</span><span class="t">${esc(q.title)}</span>${plainOpen ? "" : mark}${r === "quick" ? pickHtml(q) : word}`;
       el.onclick = () => { selected = q.id; pickedByHand = isDone(q); render(); };
-      nav.appendChild(el);
+      into.appendChild(el);
     }
   }
   const sel = nav.querySelector(".item.selected"); if (sel) sel.scrollIntoView({ block: "nearest" });
@@ -1049,6 +1131,8 @@ function renderMain() {
   // Your call: the agent only has a lean, and the axes do not separate the options, so no chips.
   const lv = levelOf(q), yours = lv === "yours";
   const pill = lv ? `<div class="imp ${lv}"><b>${LEVEL_NAMES[lv]}</b>${q.levelReason ? `<span class="why-l">${esc(q.levelReason)}</span>` : ""}</div>` : "";
+  // q466 C: their usual pick, made for them, carries a small yellow tag so he sees it at a glance.
+  const forYou = q.answered_for_you === true ? `<div class="imp check afy"><b>Answered for you</b></div>` : "";
   const pend = pendingActions(q.id);
   const pendAnswer = pend.filter((a) => a.type === "answer").pop() || null;
   const opts = (q.options || []).map((o) => {
@@ -1084,7 +1168,7 @@ function renderMain() {
   const picked = (q.status === "answered" && q.answer) || !!s.answer || !!pendAnswer;
   main.innerHTML = `<article class="card${lk ? " locked" : ""}${picked ? " picked" : ""}">
       <div class="crumb">${crumb.join("")}</div>
-      ${pill}
+      ${pill}${forYou}${tryingTag(q)}
       <div class="title-row"><h2>${esc(q.title)}</h2>${exploreBtn}</div>
       <p class="body">${md(q.body)}</p>
       ${q.image ? pictureHtml(q) : ""}

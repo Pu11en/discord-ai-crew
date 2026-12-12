@@ -119,6 +119,9 @@ try {
   await closeBtn.click(); await page.locator("#zoom").waitFor({ state: "detached" });
   assert.equal(await page.evaluate(() => document.body.style.overflow), "", "the page scrolls again after closing");
   const board = "http://localhost:3003/boards/97acbdcf419c9c232481815a?focus=onechat_*";
+  // A stand-in for the drawing board on :3003, so the new tab loads without the real board running.
+  const fakeBoard = (ctx) => Promise.all(["http://localhost:3003/**", "http://127.0.0.1:3003/**"].map((u) => ctx.route(u, (r) => r.fulfill({ contentType: "text/html", body: "<title>board</title>" }))));
+  await fakeBoard(page.context());
   patch({ questions: [{ id: "q1", imageLink: board }] });
   const a = page.locator(".card a.q-image-link");
   await a.waitFor();
@@ -134,6 +137,7 @@ try {
   // Desktop, Deck opened as http://localhost:... (how Casey opens it): the board link moves to 127.0.0.1 so the
   // browser keeps a separate zoom for the board and the Deck.
   const desk = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await fakeBoard(desk.context());
   await desk.goto(url.replace("127.0.0.1", "localhost")); await desk.waitForSelector(".card a.q-image-link");
   assert.equal(await desk.locator(".card a.q-image-link").getAttribute("href"), board.replace("localhost", "127.0.0.1"), "board opens on 127.0.0.1 from a localhost Deck");
   const [pop2] = await Promise.all([desk.waitForEvent("popup"), desk.locator(".card img.q-image").click()]);

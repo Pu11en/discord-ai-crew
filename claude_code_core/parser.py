@@ -78,9 +78,11 @@ def _parse_system(data: dict[str, Any], event: StreamEvent) -> None:
         logger.info("Session initialized: %s", event.session_id)
     elif subtype == "compact_boundary":
         event.is_compact = True
-        metadata = data.get("compactMetadata", {})
+        # The live stream sends ``compact_metadata`` / ``pre_tokens``; the saved
+        # session file uses ``compactMetadata`` / ``preTokens``. Read both.
+        metadata = data.get("compact_metadata") or data.get("compactMetadata") or {}
         event.compact_trigger = metadata.get("trigger")
-        event.compact_pre_tokens = metadata.get("preTokens")
+        event.compact_pre_tokens = metadata.get("pre_tokens", metadata.get("preTokens"))
         logger.info(
             "Context compaction (%s) — %s tokens before compact",
             event.compact_trigger,
@@ -317,17 +319,41 @@ def _parse_progress(data: dict[str, Any], event: StreamEvent) -> None:
 
 
 def _parse_rate_limit_event(data: dict[str, Any], event: StreamEvent) -> None:
-    """Parse rate_limit_event message into a RateLimitInfo dataclass."""
+    """Parse rate_limit_event message into a RateLimitInfo dataclass.
+
+    Newer CLIs send no top-level ``utilization``; each window's number is under
+    ``unifiedWindows`` (five_hour, seven_day, ...). Those become
+    ``rate_limit_windows``, the readings worth saving.
+    """
     info = data.get("rate_limit_info", {})
     if not info:
         return
+    overage = bool(info.get("isUsingOverage", False))
+    windows = info.get("unifiedWindows")
+    readings = [
+        RateLimitInfo(
+            rate_limit_type=name,
+            status=window.get("status") or info.get("status", ""),
+            utilization=float(window["utilization"]),
+            resets_at=int(window.get("resetsAt", 0)),
+            is_using_overage=overage,
+        )
+        for name, window in (windows.items() if isinstance(windows, dict) else ())
+        if isinstance(window, dict) and isinstance(window.get("utilization"), int | float)
+    ]
+    kind = info.get("rateLimitType", "")
+    own = info.get("utilization")
+    match = next((r for r in readings if r.rate_limit_type == kind), None)
     event.rate_limit_info = RateLimitInfo(
-        rate_limit_type=info.get("rateLimitType", ""),
+        rate_limit_type=kind,
         status=info.get("status", ""),
-        utilization=float(info.get("utilization", 0.0)),
+        utilization=float(own if own is not None else match.utilization if match else 0.0),
         resets_at=int(info.get("resetsAt", 0)),
-        is_using_overage=bool(info.get("isUsingOverage", False)),
+        is_using_overage=overage,
     )
+    if own is not None and kind and match is None:
+        readings.append(event.rate_limit_info)
+    event.rate_limit_windows = tuple(readings)
 
 
 def _parse_stream_event(data: dict[str, Any], event: StreamEvent) -> None:

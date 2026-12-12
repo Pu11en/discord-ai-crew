@@ -15,24 +15,31 @@ See: Issue #90, CLAUDE.md §Key Design Decisions #7-9.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord.ext import commands, tasks
 
 from claude_code_core.frontend import ConversationSurface, Notice, NoticeLevel
+from claude_code_core.session_repo import CloseAuthority
 from claude_code_core.turn_status import ends_with_question
 
 from ..backend_settings import session_is_resumable
 from ..frontend import DiscordFrontend
-from ..thread_policy import may_post_unsolicited
+from ..goal_card import GoalCard, save_goal_card
+from ..hidden_helpers import post_plain
+from ..session_lifecycle import CloseAuthorization
+from ..thread_policy import may_post_unsolicited, thread_is_archived
 from ._run_helper import run_claude_with_config
 from .headless_backend import build_headless_runner
 from .run_config import RunConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from claude_code_core.backend import SessionBackend
     from claude_code_core.frontend import SessionFrontend
 
@@ -44,11 +51,39 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ON = frozenset({"1", "on", "true", "yes"})
+
 #: Longest brief left in the channel after a tidy scheduled run.
 BRIEF_CHARS = 600
 
 # How often the master loop wakes up to check for due tasks.
 MASTER_LOOP_INTERVAL_SECONDS = 30
+
+#: The close a scheduled run gives the thread it opened for itself.
+FINISH_WORKFLOW_ID = "scheduled-task"
+
+
+def _reopen_on() -> bool:
+    return os.environ.get("CCDB_SCHEDULED_REOPEN", "").strip().lower() in _ON
+
+
+def scheduled_finish_on() -> bool:
+    """Scheduled runs finish like any one-job chat (The owner, 7 Dec 2026).
+
+    Behind ``CCDB_SCHEDULED_FINISH=on``: a run waits for its chat to be free,
+    ends with a Jog line, closes the thread it opened for itself, and a job
+    whose chat or channel is gone posts one Alerts line naming it.
+    """
+    return os.environ.get("CCDB_SCHEDULED_FINISH", "").strip().lower() in _ON
+
+
+def _closed_by_discord(record: object) -> bool:
+    """Closed only because Discord reported the chat archived.
+
+    A daily run putting its chat away, Discord's week-long auto-archive and a
+    hand archive all land here; a person's or a workflow's close does not (it
+    stores its own authority and locks the chat), so it stays shut.
+    """
+    return getattr(record, "close_authority", None) == CloseAuthority.DISCORD_ARCHIVED.value
 
 
 class SchedulerCog(commands.Cog):
@@ -137,11 +172,14 @@ class SchedulerCog(commands.Cog):
             session_id: str | None = None
             working_dir: str | None = task.get("working_dir")
             surface: ConversationSurface | None = None
+            finish = scheduled_finish_on()
+            chat_gone = False
 
             if thread_id:
                 # Follow-up mode: post into the existing conversation.
                 surface = await self.frontend.resolve_surface(thread_id)
                 if surface is None:
+                    chat_gone = True
                     logger.warning(
                         "SchedulerCog: conversation %d not found for task %d (%s) — falling back",
                         thread_id,
@@ -159,6 +197,18 @@ class SchedulerCog(commands.Cog):
                     # open. Checked before posting: a message would un-archive it.
                     native = getattr(surface, "native_thread", None)
                     thread_hidden = native is not None and not await may_post_unsolicited(native)
+                    put_away = record is None or record.is_open or _closed_by_discord(record)
+                    if thread_hidden and put_away and await self._reopen_put_away_thread(native):
+                        thread_hidden = False
+                        if (
+                            record is not None
+                            and not record.is_open
+                            and self.session_repo is not None
+                        ):
+                            # Putting the chat away made Discord report an archive
+                            # and the thread follower closed the session to match.
+                            # That is not a close anyone asked for: bring it back.
+                            record = await self.session_repo.reopen(thread_id) or record
                     if (record is not None and not record.is_open) or thread_hidden:
                         logger.info(
                             "SchedulerCog: skipping task %d (%s); conversation %d is %s",
@@ -197,10 +247,17 @@ class SchedulerCog(commands.Cog):
                                 thread_id,
                             )
 
+            opened_here = surface is None
             if surface is None:
                 surface = await self._open_new_conversation(task)
                 if surface is None:
+                    if finish:
+                        await self._alert(task, ran=False, chat_gone=chat_gone)
                     return
+                if finish and chat_gone:
+                    await self._alert(task, ran=True, chat_gone=True)
+                if finish:
+                    await self._name_own_thread(task, surface)
 
             cloned = await build_headless_runner(
                 self.runner,
@@ -217,23 +274,32 @@ class SchedulerCog(commands.Cog):
             async def keep_reply(text: str | None, _error: str | None) -> None:
                 replies.append(text)
 
-            await run_claude_with_config(
-                RunConfig(
-                    surface=surface,
-                    runner=cloned,
-                    repo=self.session_repo,
-                    prompt=task["prompt"],
-                    session_id=session_id,
-                    registry=registry,
-                    backend_settings=self.backend_settings,
-                    unattended=True,
-                    result_sink=keep_reply,
+            async with self._run_slot(surface, cloned, on=finish) as reply_waiting:
+                await run_claude_with_config(
+                    RunConfig(
+                        surface=surface,
+                        runner=cloned,
+                        repo=self.session_repo,
+                        prompt=task["prompt"],
+                        session_id=session_id,
+                        registry=registry,
+                        backend_settings=self.backend_settings,
+                        unattended=True,
+                        result_sink=keep_reply,
+                    )
                 )
-            )
+                talked_in = reply_waiting()
             reply = replies[-1] if replies else None
+
+            if finish and opened_here and not talked_in:
+                await self._close_own_thread(task, surface, reply)
 
             if not thread_id:
                 await self._tidy_after_run(task, surface, reply)
+            elif _reopen_on():
+                # A daily report in a project's chat: a quiet run puts the chat
+                # away again (no channel brief; the chat's first message is not ours).
+                await self._tidy_after_run(task, surface, reply, brief=False)
 
             # One-shot tasks auto-disable after execution
             if task.get("one_shot"):
@@ -245,8 +311,103 @@ class SchedulerCog(commands.Cog):
         finally:
             self._running.discard(task_id)
 
-    async def _tidy_after_run(
+    def _run_slot(
+        self, surface: ConversationSurface, runner: SessionBackend, *, on: bool
+    ) -> contextlib.AbstractAsyncContextManager[Callable[[], bool]]:
+        """The chat's own run slot for this thread, so a job and a reply never overlap.
+
+        Off (the flag, or no chat cog or Discord thread, e.g. Teams): runs as before.
+        """
+        chat: Any = self.bot.cogs.get("ClaudeChatCog") if on else None
+        thread = getattr(surface, "native_thread", None)
+        if chat is None or thread is None:
+            return contextlib.nullcontext(lambda: False)
+        return chat.hold_run_slot(thread, runner)
+
+    async def _name_own_thread(self, task: dict, surface: ConversationSurface) -> None:
+        """Give the thread this run opened a goal, so its Jog names the job.
+
+        Without it the Jog read "Goal: none yet, let's plan one" under a daily job.
+        """
+        store = getattr(self.backend_settings, "repo", None)
+        if store is None:
+            return
+        card = GoalCard(
+            purpose=f"Run the scheduled {task['name']} job",
+            in_scope="this one run",
+            done_when="it reports what it did",
+        )
+        try:
+            await save_goal_card(store, surface.thread_key, card)
+        except Exception:
+            logger.warning("SchedulerCog: could not save task %s's goal", task["name"])
+
+    async def _close_own_thread(
         self, task: dict, surface: ConversationSurface, reply: str | None
+    ) -> None:
+        """Close the thread this run opened for itself, like a finished one-job chat.
+
+        Only a thread the scheduler made for this run: never a main chat or
+        Ultraplan (those come in through ``thread_id``). A reply that ends with a
+        question (a client's yes) leaves it open, as does a reply he already sent.
+        """
+        if isinstance(reply, str) and ends_with_question(reply):
+            return
+        lifecycle = getattr(self.bot.cogs.get("ClaudeChatCog"), "lifecycle", None)
+        if lifecycle is None:
+            return
+        try:
+            await lifecycle.close(
+                surface.thread_key,
+                CloseAuthorization.from_workflow(FINISH_WORKFLOW_ID, close_on_done=True),
+            )
+        except Exception:
+            logger.warning("SchedulerCog: could not close task %s's thread", task["name"])
+
+    async def _alert(self, task: dict, *, ran: bool, chat_gone: bool) -> None:
+        """One Alerts line when a job's chat or channel is gone, instead of a quiet log."""
+        name = task["name"]
+        if ran:
+            text = f"⚠️ The **{name}** job's chat is gone, so it runs in a new thread instead."
+        elif chat_gone:
+            text = f"⚠️ The **{name}** job couldn't run: its chat and its channel are gone."
+        else:
+            text = f"⚠️ The **{name}** job couldn't run: its channel is gone."
+        raw = os.environ.get("CCDB_ALERTS_CHANNEL_ID", "").strip()
+        if not raw.isdigit():
+            logger.warning("SchedulerCog: no alerts channel for: %s", text)
+            return
+        try:
+            await post_plain(self.bot, int(raw), text)
+        except Exception:
+            logger.warning("SchedulerCog: could not post the alert for task %s", name)
+
+    async def _reopen_put_away_thread(self, thread: object) -> bool:
+        """Unarchive a daily task's chat that a quiet run put away.
+
+        The owner (7 Dec 2026): the email report lives in the Acme email chat; a
+        quiet day puts that chat away and the next morning's report opens it
+        again instead of skipping. Behind ``CCDB_SCHEDULED_REOPEN=on``. A locked
+        chat stays shut: someone closed it on purpose.
+        """
+        if not _reopen_on() or not isinstance(thread, discord.Thread):
+            return False
+        if not thread_is_archived(thread) or getattr(thread, "locked", False) is True:
+            return False
+        try:
+            await thread.edit(archived=False)
+        except discord.HTTPException:
+            logger.warning("SchedulerCog: could not reopen thread %s", thread.id)
+            return False
+        return True
+
+    async def _tidy_after_run(
+        self,
+        task: dict,
+        surface: ConversationSurface,
+        reply: str | None,
+        *,
+        brief: bool = True,
     ) -> None:
         """Leave a short brief in the channel and put the run's thread away.
 
@@ -263,12 +424,12 @@ class SchedulerCog(commands.Cog):
         if ends_with_question(reply):
             return
         lines = [line.strip() for line in reply.strip().splitlines() if line.strip()]
-        brief = "\n".join(lines[:4])[:BRIEF_CHARS]
+        summary = "\n".join(lines[:4])[:BRIEF_CHARS] if brief else ""
         try:
             parent = thread.parent
-            if isinstance(parent, discord.TextChannel) and brief:
+            if isinstance(parent, discord.TextChannel) and summary:
                 await parent.get_partial_message(thread.id).edit(
-                    content=f"🔄 **{task['name']}**\n{brief}",
+                    content=f"🔄 **{task['name']}**\n{summary}",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             await thread.edit(archived=True)

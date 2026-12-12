@@ -31,30 +31,15 @@ from .. import ultraplan_switch, ultraplan_workers
 from ..deck_cards import writer_from_env as deck_writer_from_env
 from ..ultrabuild_headless import HeadlessSessions
 from ..ultraplan import thread_id as ultraplan_thread_id
-from ..ultraplan_workers import WorkerPool
+from ..ultraplan_workers import CHUNK, WorkerPool, chunks
 
 if TYPE_CHECKING:
     from .api_server import ApiServer
 
 logger = logging.getLogger(__name__)
 
-#: Discord's limit is 2000; a little room for safety.
-CHUNK = 1900
-
-
-def chunks(text: str, size: int = CHUNK) -> list[str]:
-    """Split ``text`` into Discord-sized messages, at line ends where possible."""
-    out: list[str] = []
-    rest = text.strip()
-    while len(rest) > size:
-        cut = rest.rfind("\n", 0, size)
-        if cut <= 0:
-            cut = size
-        out.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip("\n")
-    if rest:
-        out.append(rest)
-    return out
+#: Kept here too: the pool posts a waiting email whole with the same splitter.
+__all__ = ["CHUNK", "UltraplanWorkerRoutes", "chunks"]
 
 
 class UltraplanWorkerRoutes:

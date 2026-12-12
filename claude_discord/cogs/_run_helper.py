@@ -39,7 +39,7 @@ from claude_code_core.gowork_capacity import CapacityDecision, CapacityPolicy
 from claude_code_core.gowork_friction import FrictionEvent, append_friction
 from claude_code_core.gowork_resources import WorkerPeaks
 
-from .. import deck_net, turn_updates
+from .. import claim_check, deck_net, deck_taps, turn_updates
 from ..capacity_recovery import (
     AttemptResult,
     AttemptTarget,
@@ -49,6 +49,7 @@ from ..capacity_recovery import (
 )
 from ..catalog_query import build_catalog_hint
 from ..close_hint import build_close_hint
+from ..deck_cards import ENV_HOME as DECK_HOME_ENV
 from ..deck_cards import DeckWriter
 from ..discord_ui.ask_handler import collect_ask_answers
 from ..discord_ui.embeds import error_embed, timeout_embed
@@ -240,18 +241,16 @@ TOOL_RESULT_MAX_CHARS = 3000
 # Injected via --append-system-prompt after context compaction to prevent
 # Claude from auto-executing "pending tasks" from the compacted summary.
 _POST_COMPACT_GUARDRAIL = (
-    "⚠️ POST-COMPACT GUARDRAIL (MANDATORY): Context was just compacted. "
-    "You MUST follow these rules:\n"
-    "1. Do NOT automatically execute any external actions "
-    "(posting to Teams/Slack/Discord/email, calling external APIs, creating resources, etc.) "
-    "based on 'in progress' or 'pending' tasks in the compacted context summary.\n"
-    "2. Treat every such pending task as needing fresh authorization from the user.\n"
-    "3. Respond ONLY to what is explicitly requested in the user's current message.\n"
-    "4. If relevant, briefly mention what you were doing before compaction.\n"
-    "These rules override any implied continuation in the compacted summary."
+    "Context was just compacted (a summary squish). Just keep going on the work this chat "
+    "already approved, from where the summary says you were; do not stop to ask again.\n"
+    "Ask again only before sending, publishing or deleting (posting to Discord/Slack/"
+    "Teams/email, deploying, removing data) that the person has not approved since.\n"
+    "If relevant, mention in one line what you were doing before the squish."
 )
 
 _TIMEOUT_PATTERN = re.compile(r"Timed out after (\d+) seconds")
+# A CLI command (/compact, /goodmorning, /plugin:skill args), not a path like /tmp/x.
+_SLASH_COMMAND = re.compile(r"/[\w:-]+(?:\s|$)")
 
 
 def _make_error_embed(error: str) -> discord.Embed:
@@ -292,41 +291,13 @@ async def _build_system_context(
     ``hints`` is this turn's one snapshot of the changing hints (:func:`_dynamic_hints`);
     a turn passes the same snapshot it builds its resumed-turn note from, because
     reading them twice is not the same (the Ultraplan list marks what it showed).
+
+    With ``CCDB_STABLE_SYSTEM_PROMPT`` on, the lounge and session list are left out
+    (:func:`_turn_blocks` sends them per turn), so the text stays the same every turn.
     """
     parts: list[str] = []
-
-    # Layer 3: AI Lounge context (recent messages + invitation).
-    if config.lounge_repo is not None:
-        try:
-            recent = await config.lounge_repo.get_recent(limit=10)
-            lounge_context = build_lounge_prompt(
-                recent, current_thread_id=config.surface.thread_key
-            )
-            parts.append(lounge_context)
-            logger.debug("Lounge context built (%d recent message(s))", len(recent))
-        except Exception:
-            logger.warning("Failed to fetch lounge context — skipping", exc_info=True)
-
-    # Layer 1 + 2: Register session and build concurrency notice.
-    if config.registry is not None:
-        config.registry.register(
-            config.surface.thread_key, config.prompt[:100], config.runner.working_dir
-        )
-        others = config.registry.list_others(config.surface.thread_key)
-        if not config.slim_context:
-            notice = config.registry.build_concurrency_notice(config.surface.thread_key)
-            parts.append(notice)
-        logger.info(
-            "Concurrency notice built for thread %d (%d other active session(s), dir=%s)",
-            config.surface.thread_key,
-            len(others),
-            config.runner.working_dir or "(default)",
-        )
-    else:
-        logger.debug(
-            "No session registry — concurrency notice skipped for thread %d",
-            config.surface.thread_key,
-        )
+    if not turn_updates.stable_system_prompt():
+        parts.extend((await _turn_blocks(config)).values())
 
     # File delivery marker: always injected so Claude knows the per-thread
     # marker name, even when it discovers the mechanism from session history
@@ -391,6 +362,48 @@ async def _build_system_context(
     return "\n\n".join(parts) if parts else None
 
 
+async def _turn_blocks(config: RunConfig) -> dict[str, str]:
+    """The lounge and the other active sessions, which change between turns.
+
+    Registers this session too. They lead the system prompt, or, with
+    ``CCDB_STABLE_SYSTEM_PROMPT`` on, travel in front of the turn's message
+    (claude_discord.turn_updates) so the system prompt stays the same.
+    """
+    blocks: dict[str, str] = {}
+
+    # Layer 3: AI Lounge context (recent messages + invitation).
+    if config.lounge_repo is not None:
+        try:
+            recent = await config.lounge_repo.get_recent(limit=10)
+            blocks["lounge"] = build_lounge_prompt(
+                recent, current_thread_id=config.surface.thread_key
+            )
+            logger.debug("Lounge context built (%d recent message(s))", len(recent))
+        except Exception:
+            logger.warning("Failed to fetch lounge context — skipping", exc_info=True)
+
+    # Layer 1 + 2: Register session and build concurrency notice.
+    if config.registry is not None:
+        config.registry.register(
+            config.surface.thread_key, config.prompt[:100], config.runner.working_dir
+        )
+        others = config.registry.list_others(config.surface.thread_key)
+        if not config.slim_context:
+            blocks["sessions"] = config.registry.build_concurrency_notice(config.surface.thread_key)
+        logger.info(
+            "Concurrency notice built for thread %d (%d other active session(s), dir=%s)",
+            config.surface.thread_key,
+            len(others),
+            config.runner.working_dir or "(default)",
+        )
+    else:
+        logger.debug(
+            "No session registry — concurrency notice skipped for thread %d",
+            config.surface.thread_key,
+        )
+    return blocks
+
+
 async def _dynamic_hints(config: RunConfig) -> dict[str, str]:
     """Hints that change during a thread: the goal card and the session family.
 
@@ -438,6 +451,8 @@ async def _dynamic_hints(config: RunConfig) -> dict[str, str]:
         ledger = await _ultraplan_ledger()
         if ledger:
             hints["ultraplan_ledger"] = ledger
+        if _answered_for_you_on():
+            hints["answered_for_you"] = _answered_for_you_hint()
     else:
         from ..ultraplan_switch import notes_hint
 
@@ -447,6 +462,10 @@ async def _dynamic_hints(config: RunConfig) -> dict[str, str]:
             hints["ultraplan_notes"] = notes
         if await _deck_net_target(config, store) is not None:
             hints["deck"] = deck_net.HINT
+            if _answered_for_you_on():
+                hints["answered_for_you"] = _answered_for_you_hint()
+    if deck_taps.enabled():
+        hints["deck_taps"] = deck_taps.HINT
     if config.notify_user_id is not None:
         # Folder first: it may list this folder's other sessions under the main,
         # and the family hint below should already show them.
@@ -455,6 +474,19 @@ async def _dynamic_hints(config: RunConfig) -> dict[str, str]:
         for index, hint in enumerate(await _family_hints(config, store)):
             hints[f"family{index}"] = hint
     return hints
+
+
+def _answered_for_you_on() -> bool:
+    from ..deck_cards import answered_for_you_enabled
+
+    return answered_for_you_enabled()
+
+
+def _answered_for_you_hint() -> str:
+    """Plan-mode note: mark cards answered for the owner and name them in one reply line."""
+    from ..deck_cards import ANSWERED_FOR_YOU_HINT
+
+    return ANSWERED_FOR_YOU_HINT
 
 
 async def _ultraplan_ledger() -> str | None:
@@ -475,7 +507,9 @@ async def _deck_net_target(config: RunConfig, store: Any) -> tuple[DeckWriter, s
 
     Project chats only: an attended Discord chat with the control plane (the same
     ones that get the goal card), not Ultraplan (it has its own card rules), not a
-    helper (it reports to its main chat), and only when a Deck is configured.
+    helper (it reports to its main chat), and only when a Deck is configured. In
+    strict mode (``CCDB_DECK_NET_STRICT``) not an Ultrabuild part, check or merge
+    chat either (builds never ask them on the Deck).
     """
     from ..deck_cards import writer_from_env
     from ..session_family import is_helper, load_meta
@@ -497,6 +531,12 @@ async def _deck_net_target(config: RunConfig, store: Any) -> tuple[DeckWriter, s
         return None
     try:
         if store is not None and is_helper(await load_meta(store, config.surface.thread_key)):
+            return None
+        if (
+            store is not None
+            and deck_net.strict_enabled()
+            and await deck_net.is_build_session(store, config.surface.thread_key)
+        ):
             return None
     except Exception:
         logger.warning("Deck net: family record unreadable", exc_info=True)
@@ -551,6 +591,38 @@ async def _deck_net_finish(config: RunConfig, processor: EventProcessor) -> None
     if card is not None:
         logger.info(
             "Deck net: put thread %d's ask on the Deck as %s", config.surface.thread_key, card
+        )
+
+
+#: A Deck read takes milliseconds; past this the reply stands without its footer.
+DECK_READBACK_TIMEOUT = 4.0
+
+
+async def _deck_readback_finish(config: RunConfig, processor: EventProcessor) -> None:
+    """Card numbers a reply names get one footer line with their real Deck state (q888).
+
+    Facts only: no reading of what the reply claims, no correction, no new turn (the
+    footer is a plain bot message, which never starts a turn). Never breaks the turn.
+    """
+    text = processor.final_assistant_text
+    thread = config.thread
+    if processor.final_error or not text or thread is None:
+        return
+    if config.session_origin != "discord" or not claim_check.card_refs(text):
+        return
+    home = os.environ.get(DECK_HOME_ENV, "").strip()
+    if not home:
+        return
+    try:
+        line = await asyncio.wait_for(
+            asyncio.to_thread(claim_check.readback_line, text, os.path.expanduser(home)),
+            DECK_READBACK_TIMEOUT,
+        )
+        if line is not None:
+            await thread.send(line, allowed_mentions=discord.AllowedMentions.none())
+    except Exception:
+        logger.warning(
+            "Deck read-back: no footer for thread %d", config.surface.thread_key, exc_info=True
         )
 
 
@@ -841,17 +913,28 @@ async def run_claude_with_config(config: RunConfig) -> str | None:
     # twice, the second read differs: the Ultraplan list marks finished messages as
     # shown, so a resumed chat never saw them (Astra's check F6, 7 Dec).
     hints = await _dynamic_hints(config)
+    stable = turn_updates.stable_system_prompt()
+    per_turn = await _turn_blocks(config) if stable else {}
+    resuming = config.session_id is not None
+    # A command must reach the CLI as typed, so it carries no update in front.
+    command = stable and _SLASH_COMMAND.match(config.prompt) is not None
     built = await _build_system_context(config, hints)
     system_context = _merge_system_context(
         getattr(config.runner, "append_system_prompt", None), built
     )
     # The system prompt is frozen after a conversation's first turn, so hints that
-    # changed since then go in front of this turn's message instead.
-    note = turn_updates.note_for(
-        config.surface.thread_key,
-        hints,
-        resuming=config.session_id is not None,
-    )
+    # changed since then go in front of this turn's message instead. A command's
+    # update waits a turn: a chat opened with one remembers only its hints (they are in
+    # its system prompt), so its next turn's update carries the whole lounge and session
+    # list.
+    if command:
+        note = None
+        if not resuming:
+            turn_updates.note_for(config.surface.thread_key, hints, resuming=False)
+    else:
+        note = turn_updates.note_for(
+            config.surface.thread_key, hints, resuming=resuming, per_turn=per_turn
+        )
     if note:
         config = replace(config, turn_note=note)
     runner = (
@@ -1214,8 +1297,97 @@ async def _finish_turn(config: RunConfig, processor: EventProcessor) -> str | No
     # "done", so the caller can tell a failure from an empty answer.
     await _save_last_reply(config, processor.final_assistant_text)
     await _deck_net_finish(config, processor)
+    await _deck_readback_finish(config, processor)
+    await _extra_chats_close(config)
+    await _zero_card_close(config)
+    await _channel_card(config, processor.final_error)
     await _emit_result_sink(config, processor.final_assistant_text, processor.final_error)
     return processor.session_id
+
+
+async def _extra_chats_close(config: RunConfig) -> None:
+    """One main chat per project: tell the folder's idle extra chats to hand over.
+
+    Off unless ``CCDB_EXTRA_CHATS_CLOSE`` is set; never breaks the turn.
+    """
+    from .. import extra_chats
+
+    if not extra_chats.enabled() or config.repo is None:
+        return
+    store = getattr(config.backend_settings, "repo", None)
+    api_port = getattr(config.runner, "api_port", None)
+    if store is None or not isinstance(api_port, int) or config.unattended:
+        return
+    folder = getattr(config.runner, "working_dir", None)
+    if not isinstance(folder, str):
+        return
+    running = {s.thread_id for s in config.registry.list_active()} if config.registry else set()
+    running.discard(config.surface.thread_key)  # this turn has ended
+    try:
+        await extra_chats.tell_extras(
+            store,
+            config.repo,
+            folder,
+            send=extra_chats.api_sender(api_port, getattr(config.runner, "api_secret", None)),
+            running=running,
+        )
+    except Exception:
+        logger.warning(
+            "extra chats in %s not told to hand over (thread %d)",
+            folder,
+            config.surface.thread_key,
+            exc_info=True,
+        )
+
+
+async def _zero_card_close(config: RunConfig) -> None:
+    """Nothing waiting on the project's Deck tab: put its idle chats away.
+
+    Off unless ``CCDB_ZERO_CARD_CLOSE`` is set; never breaks the turn. With
+    ``CCDB_ZERO_CARD_IDLE_MINUTES`` set, the 15-minute sweep does this instead, so a
+    chat is never put away right after it answers them (Widgetco, 7 Dec).
+    """
+    from .. import zero_card_close
+
+    if not zero_card_close.enabled() or config.repo is None or config.unattended:
+        return
+    if zero_card_close.idle_minutes() is not None:
+        return
+    lifecycle = zero_card_close.lifecycle()
+    home = zero_card_close.deck_home()
+    folder = getattr(config.runner, "working_dir", None)
+    if lifecycle is None or home is None or not isinstance(folder, str):
+        return
+    running = {s.thread_id for s in config.registry.list_active()} if config.registry else set()
+    running.discard(config.surface.thread_key)  # this turn has ended
+    try:
+        tasks = await _wakeup_task_repo.get_all() if _wakeup_task_repo is not None else []
+        await zero_card_close.close_if_empty(
+            getattr(config.backend_settings, "repo", None),
+            config.repo,
+            folder,
+            lifecycle=lifecycle,
+            home=home,
+            running=running,
+            tasks=tasks,
+        )
+    except Exception:
+        logger.warning(
+            "zero-card close skipped for %s (thread %d)",
+            folder,
+            config.surface.thread_key,
+            exc_info=True,
+        )
+
+
+async def _channel_card(config: RunConfig, error: str | None) -> None:
+    """Refresh the project channel's pinned card (``CCDB_CHANNEL_PINNED_CARD``)."""
+    from .. import channel_card
+
+    try:
+        await channel_card.after_turn(config, error=error)
+    except Exception:
+        logger.warning("channel card skipped", exc_info=True)
 
 
 async def _save_last_reply(config: RunConfig, text: str | None) -> None:

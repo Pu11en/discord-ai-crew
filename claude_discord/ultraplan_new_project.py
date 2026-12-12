@@ -17,6 +17,12 @@ a second card for it, and nothing made the folder on any yes.
 
 The card's ``started`` field is the record: a started card is never started again, and
 ``refs`` holds the pieces already merged into it, so a retried post does nothing.
+
+**Right away, no card** (q318 A, 9 Dec 2026: "make the new project and start planning it,
+tell you in one line"): with ``CCDB_ULTRAPLAN_NEW_PROJECT_ROOT`` set, a sorter piece for
+a project that does not exist yet is made at once (:func:`make_now`, the same folder
+start as a yes) and their words go to its new chat as that message's piece; the line
+under their message is :data:`STARTED_LINE`. Unset: a yes card, as before.
 No model call; the Deck is written only through its own CLI (``deck_cards``).
 """
 
@@ -85,7 +91,7 @@ def said_words(card: Mapping[str, Any]) -> str:
 AGENTS_MD = """\
 # {name}
 
-Started {date} from the owner's yes to a new-project card in Ultraplan. Their words:
+Started {date} {how}. Their words:
 
 {quoted}
 
@@ -93,7 +99,13 @@ Project facts, decisions and progress notes go here.
 """
 
 
-def make_folder(root: str, name: str, words: str) -> str:
+FROM_CARD = "from the owner's yes to a new-project card in Ultraplan"
+FROM_WORDS = "from the owner's words in Ultraplan (a new project, started right away)"
+#: The line under their message when a new project was started from it (q318 A).
+STARTED_LINE = "🆕 Started a new project: {name}"
+
+
+def make_folder(root: str, name: str, words: str, *, how: str = FROM_CARD) -> str:
     """``<root>/<name>`` with ``git init`` and a short AGENTS.md; existing ones are kept."""
     folder_name = slug(name)
     if not folder_name:
@@ -110,10 +122,20 @@ def make_folder(root: str, name: str, words: str) -> str:
     if not agents.exists():
         quoted = "\n".join(f"> {line}" for line in words.splitlines()) or "> (none)"
         agents.write_text(
-            AGENTS_MD.format(name=name, date=dt.date.today().isoformat(), quoted=quoted),
+            AGENTS_MD.format(name=name, date=dt.date.today().isoformat(), how=how, quoted=quoted),
             encoding="utf-8",
         )
     return folder
+
+
+def make_now(name: str, words: str) -> str | None:
+    """The folder for a brand-new project their message names, made right away under
+    ``CCDB_ULTRAPLAN_NEW_PROJECT_ROOT``; ``None`` when that is unset or there is no
+    usable name (a yes card instead)."""
+    root = new_project_root()
+    if root is None or not slug(name):
+        return None
+    return make_folder(root, name, words, how=FROM_WORDS)
 
 
 class NewProjects:

@@ -42,10 +42,12 @@ from claude_code_core.session_repo import LifecycleState
 from claude_code_core.thread_search import run_thread_search
 from claude_code_core.transcript_search import default_transcripts_root
 
+from .. import decisions as decision_rules
 from .. import ultraplan_resume, ultraplan_rules, ultraplan_sorters, ultraplan_workers
 from ..agent_router import AgentRoute, parse_agent_routes
 from ..backend_settings import ALL_BACKENDS
 from ..catalog_service import entry_to_dict, project_to_dict, resolution_to_dict
+from ..database.decision_repo import DecisionRepository
 from ..database.spoken_receipts import SpokenReceiptRepository, payload_hash
 from ..deck_cards import DeckError
 from ..deck_cards import writer_from_env as deck_writer_from_env
@@ -122,6 +124,7 @@ from ..ultraplan import thread_id as ultraplan_thread_id
 from ..voice_labels import SPOKEN_LABELS, ULTRAPLAN_TITLE, thread_id_from_key
 from ..voice_tags import VoiceTagger, fixed_label
 from . import ingest_manifest, teams_sync
+from .deck_answers_api import DeckAnswersRoutes
 from .teams_store import TeamsVaultStore
 from .teams_sync import ThreadRef
 from .ultrabuild_api import UltrabuildRoutes
@@ -635,6 +638,10 @@ class ApiServer:
         self._lounge_mirror_disabled = False
 
         self.spoken_receipts = SpokenReceiptRepository(repo.db_path)
+        # Classified decisions (q886 A), opened on first use; the frozen seed is
+        # loaded then (rows already stored keep their state).
+        self.decision_repo: DecisionRepository | None = None
+        self._decision_lock = asyncio.Lock()
         # Ultrabuild (/api/builds): off unless CCDB_ULTRABUILD=on.
         self.ultrabuild = UltrabuildRoutes(self)
         # Ultraplan's hidden project workers: off unless CCDB_ULTRAPLAN_WORKERS=on.
@@ -656,6 +663,8 @@ class ApiServer:
         install_fixed_rules(self)
         # Ultraplan's small door for other sources: off unless CCDB_ULTRAPLAN_INTAKE=on.
         self.ultraplan_intake = UltraplanIntakeRoutes(self)
+        # When and what the owner tapped on the Deck: off unless CCDB_DECK_TAP_ANSWERS=on.
+        self.deck_answers = DeckAnswersRoutes()
         self.app = web.Application(client_max_size=self.max_body_bytes)
         if os.getenv("CCDB_CONTROL_PLANE_HOST_GUARD", "1").lower() not in ("0", "false", "no"):
             self.app.middlewares.append(self._host_middleware)
@@ -681,6 +690,10 @@ class ApiServer:
         self.app.router.add_get("/api/tasks", self.list_tasks)
         self.app.router.add_delete("/api/tasks/{id}", self.delete_task)
         self.app.router.add_patch("/api/tasks/{id}", self.patch_task)
+        # Classified decisions: decided -> building -> built -> checked (q886 A)
+        self.app.router.add_get("/api/decisions", self.list_decisions)
+        self.app.router.add_get("/api/decisions/unclassified", self.list_unclassified_decisions)
+        self.app.router.add_patch("/api/decisions", self.patch_decision)
         # AI Lounge routes (requires lounge_repo)
         self.app.router.add_get("/api/lounge", self.get_lounge)
         self.app.router.add_post("/api/lounge", self.post_lounge)
@@ -715,6 +728,7 @@ class ApiServer:
         self.ultraplan_workers.register(self.app)
         self.ultraplan_status.register(self.app)
         self.ultraplan_intake.register(self.app)
+        self.deck_answers.register(self.app)
         # The same delivery, but for words a person said out loud rather than
         # a peer session's relay — see claude_discord/spoken.py for why the two
         # cannot share a prompt or a guard.
@@ -871,6 +885,7 @@ class ApiServer:
         self.ultraplan_status.start()
         self.start_ultraplan_resume()
         self.ultraplan_sorters.start()
+        self.ultrabuild.start_rearm()
 
     def start_ultraplan_resume(self) -> asyncio.Task[list[str]] | None:
         """Once Discord is ready, resume every Ultraplan job left mid-work (once)."""
@@ -1290,6 +1305,88 @@ class ApiServer:
         if deleted:
             return web.json_response({"status": "deleted"})
         return web.json_response({"error": "Task not found"}, status=404)
+
+    async def decision_store(self) -> DecisionRepository:
+        """The decision repository, created (and the seed loaded) on first use."""
+        async with self._decision_lock:
+            if self.decision_repo is None:
+                repo = DecisionRepository(self.repo.db_path)
+                await repo.init_db()
+                seed = decision_rules.seed_path()
+                if seed.is_file():
+                    result = await repo.import_seed(decision_rules.load_seed(seed))
+                    logger.info("Decision seed %s: %s", seed.name, result)
+                self.decision_repo = repo
+            return self.decision_repo
+
+    async def list_decisions(self, request: web.Request) -> web.Response:
+        """GET /api/decisions?state=decided&kind=build (kind defaults to build; "all")."""
+        store = await self.decision_store()
+        try:
+            rows = await store.list(
+                state=request.query.get("state") or None,
+                kind=request.query.get("kind") or "build",
+            )
+        except decision_rules.DecisionError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"decisions": rows})
+
+    async def list_unclassified_decisions(self, request: web.Request) -> web.Response:
+        """GET /api/decisions/unclassified: answered cards waiting for a kind."""
+        store = await self.decision_store()
+        return web.json_response({"unclassified": await store.unclassified()})
+
+    async def patch_decision(self, request: web.Request) -> web.Response:
+        """PATCH /api/decisions: add a classified record or move one on.
+
+        New card: ``card_id``, ``title``, ``kind`` (starts ``decided``). Existing card:
+        ``card_id`` plus ``state`` (one step on; ``built`` needs ``commit``, ``checked``
+        also ``evidence``) and/or a new ``title``/``kind``. Bad input is 400, no change.
+        """
+        try:
+            data = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        store = await self.decision_store()
+        try:
+            card_id = decision_rules.check_card_id(data.get("card_id"))
+            # A supplied field is validated even when it is null; only absence skips it.
+            title = decision_rules.check_title(data["title"]) if "title" in data else None
+            kind = decision_rules.check_kind(data["kind"]) if "kind" in data else None
+            state = decision_rules.check_state(data["state"]) if "state" in data else None
+            commit = data.get("commit")
+            evidence = data.get("evidence")
+            if commit is not None and not isinstance(commit, str):
+                raise decision_rules.DecisionError("commit must be a string")
+            if evidence is not None and not isinstance(evidence, str):
+                raise decision_rules.DecisionError("evidence must be a string")
+            existing = await store.get(card_id)
+            if existing is None:
+                if title is None or kind is None:
+                    raise decision_rules.DecisionError(
+                        f"no decision {card_id}; give title and kind to add it"
+                    )
+                if state not in (None, "decided"):
+                    raise decision_rules.DecisionError("a new decision starts as decided")
+                await store.add_if_absent(card_id, title, kind, "decided", None)
+                status = 200
+            else:
+                if state is not None:
+                    await store.set_state(
+                        card_id,
+                        state,
+                        commit=commit,
+                        evidence=evidence,
+                        project_root=decision_rules.project_root(),
+                    )
+                await store.classify(card_id, title=title, kind=kind)
+                status = 200
+        except decision_rules.DecisionError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        logger.info("Decision %s updated", _sanitize_log(card_id))
+        return web.json_response({"decision": await store.get(card_id)}, status=status)
 
     async def patch_task(self, request: web.Request) -> web.Response:
         """PATCH /api/tasks/{id} — update a task.
@@ -1790,6 +1887,10 @@ class ApiServer:
         import discord as _discord
 
         sends = [piece for piece in pieces if not piece.card]
+        from .. import project_channels
+
+        for piece in sends:  # each project's channel back from 💤 PARKED first (9 Dec)
+            await project_channels.unpark(cog, piece.folder)
         # Hidden workers on: each piece starts or feeds its project's worker, no thread.
         workers_on = self.ultraplan_workers.enabled()
         # Switch-over: only trial projects use workers, none after 'go back'.
@@ -2405,7 +2506,7 @@ class ApiServer:
         response_extra: dict[str, object] | None,
     ) -> web.Response:
         """Deliver a relay the guard already admitted and counted; 202 = delivered."""
-        from ..cogs.claude_chat import ClaudeChatCog
+        from ..cogs.claude_chat import ClaudeChatCog, gone_chat_text, relay_gone_named
 
         cog: ClaudeChatCog | None = self.bot.cogs.get("ClaudeChatCog")  # type: ignore[assignment]
         if cog is None:
@@ -2423,6 +2524,12 @@ class ApiServer:
         if thread is None:
             try:
                 thread = await self.bot.fetch_channel(thread_id)
+            except _discord.NotFound as exc:
+                if not relay_gone_named():
+                    return web.json_response({"error": str(exc)}, status=404)
+                gone = gone_chat_text(await self._gone_chat_name(thread_id, meta), thread_id)
+                logger.warning("Relay from thread %s not delivered: %s", from_thread, gone)
+                return web.json_response({"error": gone}, status=404)
             except Exception as exc:
                 return web.json_response({"error": str(exc)}, status=404)
         if not isinstance(thread, _discord.Thread):
@@ -2469,6 +2576,17 @@ class ApiServer:
             },
             status=202,
         )
+
+    async def _gone_chat_name(self, thread_id: int, meta: dict[str, Any] | None) -> str | None:
+        """What a deleted chat was called: its spawn title, else its project folder."""
+        title = (meta or {}).get("title")
+        if isinstance(title, str) and title.strip():
+            return title
+        record = await self.session_repo.get(thread_id) if self.session_repo else None
+        folder = getattr(record, "working_dir", None)
+        if not isinstance(folder, str) or not folder:
+            return None
+        return Path(folder).name or None
 
     def _require_claims_repo(self) -> web.Response | None:
         """Return a 503 response if claims_repo is not configured."""
@@ -3875,7 +3993,8 @@ class ApiServer:
                 return refusal
             assert parent_thread_id is not None
             thread_name = child_title(
-                thread_name or prompt[:100], await self._spoken_tag(parent_thread_id)
+                await self._helper_job(thread_name or prompt[:100], working_dir, parent_thread_id),
+                await self._spoken_tag(parent_thread_id),
             )
             prompt = f"{prompt}\n\nGoal: {goal}\nDone when: {done_when}"
         elif default_mode() is not None and (thread_name or prompt):
@@ -4036,6 +4155,7 @@ class ApiServer:
         its last words go to the chat that started it.
         """
         from .. import hidden_helpers
+        from ..session_family import latest_part
 
         if self.lifecycle is None:
             return
@@ -4045,8 +4165,12 @@ class ApiServer:
         meta = await load_meta(self.settings_repo, thread_id)
         words = hidden_helpers.last_words(reply)
         parent_id = parent_of(meta)
-        if parent_id is not None:
-            name = hidden_helpers.short_title(str((meta or {}).get("title") or "helper"))
+        title = str((meta or {}).get("title") or "helper")
+        name = hidden_helpers.short_title(title)
+        # CCDB_HELPER_NO_REPORT_WAKE=on: the parent is woken to pick the job back up
+        # (below, once the helper is closed) instead of getting a notice only.
+        wake = parent_id is not None and hidden_helpers.no_report_wake_enabled()
+        if parent_id is not None and not wake:
             await self._post_to_parent(
                 parent_id,
                 f"⚠️ The hidden helper **{name}** stopped without a result.\n"
@@ -4059,6 +4183,19 @@ class ApiServer:
                 )
             await self.lifecycle.close(
                 thread_id, CloseAuthorization.from_workflow(FAMILY_WORKFLOW_ID, close_on_done=True)
+            )
+        if wake and parent_id is not None:
+            if self.settings_repo is not None:
+                parent_id = await latest_part(self.settings_repo, parent_id)
+            await self._wake_parent(
+                parent_id,
+                thread_id,
+                title,
+                words,
+                hidden_helpers.STOPPED_WAKE_ID,
+                hidden=True,
+                notice=hidden_helpers.stopped_notice(name, words),
+                prompt=hidden_helpers.stopped_prompt(name=name, words=words),
             )
 
     async def _helper_spawn_check(
@@ -4105,6 +4242,19 @@ class ApiServer:
                 409,
             )
         return None, parent_thread_id, goal, done_when
+
+    async def _helper_job(self, job: str, working_dir: str | None, parent_thread_id: int) -> str:
+        """A helper's job words plus the crew word of the project it helps (q436 C):
+        ``check prices (Vega)``. Its folder, else its main chat's; no crew word: as is."""
+        from .. import hidden_helpers
+
+        folder = working_dir
+        if not folder and self.session_repo is not None:
+            with contextlib.suppress(Exception):
+                record = await self.session_repo.get(parent_thread_id)
+                folder = getattr(record, "working_dir", None) if record is not None else None
+        crew = await hidden_helpers.crew_word_for(self.settings_repo, folder)
+        return hidden_helpers.crew_title(job, crew)
 
     async def _spoken_tag(self, thread_id: int) -> str | None:
         """The thread's spoken star tag (stored, else read off its title).
@@ -5395,6 +5545,8 @@ class ApiServer:
         close_id: str,
         *,
         hidden: bool = False,
+        notice: str | None = None,
+        prompt: str | None = None,
     ) -> None:
         """Start a turn in the session that opened a finished helper, once per close.
 
@@ -5403,9 +5555,10 @@ class ApiServer:
         repeated close call a no-op, while a reopened helper's next close reports
         again. A parent that is closed or unknown is never reopened: it gets the
         plain notice only, as before, and so does a parent whose turn could not be
-        started.
+        started. ``notice`` and ``prompt`` replace the "finished" wording (a helper
+        that stopped without a report).
         """
-        notice = (
+        notice = notice or (
             f"✅ {helper_ref(child_id, hidden=hidden)}{' '.join(title.split())} finished: {result}"
         )
         # Checked and claimed before any await, so overlapping calls wake once.
@@ -5428,8 +5581,12 @@ class ApiServer:
 
         # Agent text in a turn-starting post: no @everyone or user pings.
         escape = _discord.utils.escape_mentions
-        prompt = helper_result_prompt(
-            child_id=child_id, title=escape(title), result=escape(result), hidden=hidden
+        prompt = (
+            escape(prompt)
+            if prompt
+            else helper_result_prompt(
+                child_id=child_id, title=escape(title), result=escape(result), hidden=hidden
+            )
         )
 
         async def _deliver() -> None:

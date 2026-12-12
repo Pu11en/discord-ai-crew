@@ -140,3 +140,56 @@ def test_the_real_deck_takes_the_cards(tmp_path: Path) -> None:
     writer = DeckWriter(home=home, server=_REAL, node=_NODE)
     assert writer.add_cards(str(folder), [_card("Real?")], topic="Ultraplan") == ["q1"]
     assert count_open_cards(home, folder) == 1
+
+
+class TestAnsweredForYou:
+    """Casey (q466 C): a card answered for them carries a mark the Deck shows as a tag."""
+
+    def test_a_card_answered_for_him_is_marked_and_answered(
+        self, fake: DeckWriter, tmp_path: Path
+    ) -> None:
+        card = {**_card("Plain words in replies?"), "answered_for_you": True}
+        ids = fake.add_cards(str(tmp_path), [card, _card("Still yours?")], topic="x")
+        session = next((fake.home / "sessions" / deck_key(project_root(tmp_path))).iterdir())
+        state = json.loads((session / "state.json").read_text())
+        mine, open_card = state["questions"]
+        assert mine["id"] == ids[0]
+        assert mine["answered_for_you"] is True and mine["status"] == "answered"
+        assert mine["answer"] == {"kind": "option", "option": "A"}, "their usual pick, the rec"
+        assert "answered_for_you" not in open_card and open_card["status"] == "open"
+        assert count_open_cards(fake.home, tmp_path) == 1
+
+    def test_answer_card_can_mark_it_answered_for_him(
+        self, fake: DeckWriter, tmp_path: Path
+    ) -> None:
+        fake.add_cards(str(tmp_path), [_card("One?")], topic="x")
+        (hit,) = fake.find_card("q1")
+        fake.answer_card(hit, ["B"], "Matches your 4 Dec answer.", for_you=True)
+        session = Path(hit.session)
+        last = json.loads((session / "state.json").read_text())["questions"][-1]
+        assert last["answered_for_you"] is True and last["status"] == "answered"
+
+    def test_a_plain_answer_has_no_mark(self, fake: DeckWriter, tmp_path: Path) -> None:
+        fake.add_cards(str(tmp_path), [_card("One?")], topic="x")
+        (hit,) = fake.find_card("q1")
+        fake.answer_card(hit, ["A"], "He said A.")
+        last = json.loads((Path(hit.session) / "state.json").read_text())["questions"][-1]
+        assert "answered_for_you" not in last
+
+
+@pytest.mark.skipif(
+    not (_REAL.is_file() and Path(_NODE).exists()), reason="the real Deck is not on this machine"
+)
+def test_the_real_deck_takes_an_answered_for_you_card(tmp_path: Path) -> None:
+    home = tmp_path / "deck-home"
+    home.mkdir()
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    writer = DeckWriter(home=home, server=_REAL, node=_NODE)
+    card = {**_card("Real for you?"), "answered_for_you": True}
+    assert writer.add_cards(str(folder), [card, _card("Open?")], topic="x") == ["q1", "q2"]
+    assert count_open_cards(home, folder) == 1
+    session = next((home / "sessions" / deck_key(project_root(folder))).iterdir())
+    q1 = json.loads((session / "state.json").read_text())["questions"][0]
+    assert q1["answered_for_you"] is True and q1["status"] == "answered"

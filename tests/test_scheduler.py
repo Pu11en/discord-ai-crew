@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -446,6 +446,7 @@ class TestFollowUpRespectsSessionState:
         backend: str,
         archived: bool = False,
         one_shot: bool = False,
+        close_authority: str = "direct_interaction",
     ):
         import discord
 
@@ -456,7 +457,7 @@ class TestFollowUpRespectsSessionState:
         sessions = SessionRepository(path)
         await sessions.save(555555, "codex-rollout-id", "/work", backend="codex")
         if closed:
-            await sessions.request_close(555555, "direct_interaction")
+            await sessions.request_close(555555, close_authority)
             await sessions.mark_closed(555555, "done")
         task = await repo.get(
             await repo.create(
@@ -527,3 +528,186 @@ class TestFollowUpRespectsSessionState:
         ):
             await cog._run_task(task)
         assert run.call_args[0][0].session_id is None, "Claude cannot resume a Codex rollout"
+
+
+class TestDailyTaskReopensItsThread:
+    """Casey (7 Dec 2026): a daily report lives in its project's chat; a quiet
+    run puts the chat away and the next morning's run opens it again."""
+
+    async def test_archived_thread_is_reopened_and_posted_to(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=False, backend="codex", archived=True
+        )
+        thread = cog._test_thread
+        with (
+            patch("claude_discord.cogs.scheduler.build_headless_runner", new_callable=AsyncMock),
+            patch(
+                "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+            ) as run,
+        ):
+            await cog._run_task(task)
+        thread.edit.assert_any_await(archived=False)
+        run.assert_awaited_once()
+        assert run.call_args[0][0].surface.thread_key == 555555
+        assert run.call_args[0][0].session_id == "codex-rollout-id"
+
+    async def test_open_thread_is_posted_to_as_before(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=False, backend="codex"
+        )
+        thread = cog._test_thread
+        with (
+            patch("claude_discord.cogs.scheduler.build_headless_runner", new_callable=AsyncMock),
+            patch(
+                "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+            ) as run,
+        ):
+            await cog._run_task(task)
+        run.assert_awaited_once()
+        assert call(archived=False) not in thread.edit.await_args_list
+
+    async def test_quiet_follow_up_puts_the_thread_away_again(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        monkeypatch.setenv("CCDB_SCHEDULED_TIDY", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=False, backend="codex", archived=True
+        )
+        thread = cog._test_thread
+
+        async def reply(config) -> None:
+            await config.result_sink("All quiet today. 0 new emails.", None)
+
+        with (
+            patch("claude_discord.cogs.scheduler.build_headless_runner", new_callable=AsyncMock),
+            patch("claude_discord.cogs.scheduler.run_claude_with_config", side_effect=reply),
+        ):
+            await cog._run_task(task)
+        assert thread.edit.await_args_list[-1] == call(archived=True)
+
+    async def test_follow_up_with_a_question_stays_open(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        monkeypatch.setenv("CCDB_SCHEDULED_TIDY", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=False, backend="codex", archived=True
+        )
+        thread = cog._test_thread
+
+        async def reply(config) -> None:
+            await config.result_sink("James wrote back. Send the quote?", None)
+
+        with (
+            patch("claude_discord.cogs.scheduler.build_headless_runner", new_callable=AsyncMock),
+            patch("claude_discord.cogs.scheduler.run_claude_with_config", side_effect=reply),
+        ):
+            await cog._run_task(task)
+        assert call(archived=True) not in thread.edit.await_args_list
+
+    async def test_flag_off_still_skips_an_archived_thread(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.delenv("CCDB_SCHEDULED_REOPEN", raising=False)
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=False, backend="codex", archived=True
+        )
+        with patch(
+            "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+        ) as run:
+            await cog._run_task(task)
+        run.assert_not_awaited()
+        cog._test_thread.edit.assert_not_awaited()
+
+    async def test_closed_session_is_not_reopened(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path, repo, closed=True, backend="codex", archived=True
+        )
+        with patch(
+            "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+        ) as run:
+            await cog._run_task(task)
+        run.assert_not_awaited()
+        cog._test_thread.edit.assert_not_awaited()
+
+    async def test_put_away_chat_whose_session_discord_closed_is_reopened(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        """The whole-thing check (7 Dec 2026): putting the chat away makes
+        Discord report an archive, the thread follower closes the session on
+        Discord's word, and the next morning's run must still reopen it."""
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path,
+            repo,
+            closed=True,
+            backend="codex",
+            archived=True,
+            close_authority="discord_archived",
+        )
+        thread = cog._test_thread
+        with (
+            patch("claude_discord.cogs.scheduler.build_headless_runner", new_callable=AsyncMock),
+            patch(
+                "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+            ) as run,
+        ):
+            await cog._run_task(task)
+        thread.edit.assert_any_await(archived=False)
+        run.assert_awaited_once()
+        assert run.call_args[0][0].session_id == "codex-rollout-id"
+        record = await cog.session_repo.get(555555)
+        assert record is not None and record.is_open
+
+    async def test_discord_closed_session_stays_shut_with_the_flag_off(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.delenv("CCDB_SCHEDULED_REOPEN", raising=False)
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path,
+            repo,
+            closed=True,
+            backend="codex",
+            archived=True,
+            close_authority="discord_archived",
+        )
+        with patch(
+            "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+        ) as run:
+            await cog._run_task(task)
+        run.assert_not_awaited()
+        cog._test_thread.edit.assert_not_awaited()
+        record = await cog.session_repo.get(555555)
+        assert record is not None and not record.is_open
+
+    async def test_locked_chat_is_not_reopened_even_if_discord_closed_it(
+        self, tmp_path, repo: TaskRepository, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("CCDB_SCHEDULED_REOPEN", "on")
+        cog, task = await TestFollowUpRespectsSessionState._setup(
+            tmp_path,
+            repo,
+            closed=True,
+            backend="codex",
+            archived=True,
+            close_authority="discord_archived",
+        )
+        cog._test_thread.locked = True
+        with patch(
+            "claude_discord.cogs.scheduler.run_claude_with_config", new_callable=AsyncMock
+        ) as run:
+            await cog._run_task(task)
+        run.assert_not_awaited()
+        cog._test_thread.edit.assert_not_awaited()
+        record = await cog.session_repo.get(555555)
+        assert record is not None and not record.is_open

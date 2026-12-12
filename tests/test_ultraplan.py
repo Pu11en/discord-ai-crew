@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import os
 import shutil
@@ -20,8 +21,13 @@ from claude_discord.database.notification_repo import NotificationRepository
 from claude_discord.database.settings_repo import SettingsRepository
 from claude_discord.deck_status import count_open_cards
 from claude_discord.ext.api_server import ApiServer
-from claude_discord.folder_main import folder_hints, folder_main, take_seat
-from claude_discord.session_family import META_KEY, add_child
+from claude_discord.folder_main import SEAT_KEY, folder_hints, folder_main, take_seat
+from claude_discord.session_family import (
+    CONTINUED_KEY,
+    META_KEY,
+    add_child,
+    record_continuation,
+)
 from claude_discord.ultraplan import (
     MAX_SOURCE_MESSAGES,
     build_piece_message,
@@ -334,6 +340,32 @@ class TestRoute:
             assert call.kwargs["resume_latest"] is True and call.kwargs["interrupt"] is False
         fx.cog.spawn_session.assert_not_awaited()
 
+    async def test_a_parked_project_channel_comes_back_before_the_words(
+        self, fx: _Fx, folders: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """9 Dec: Ultraplan routing to a project in the 💤 PARKED group moves its channel
+        back under PROJECTS first (project_channels.unpark), then the words go."""
+        from claude_discord import project_channels
+
+        log: list[str] = []
+
+        async def unpark(cog: object, folder: str) -> bool:
+            log.append(f"unpark {Path(folder).name}")
+            return True
+
+        async def deliver(target: object, *_: object, **__: object) -> None:
+            log.append("delivered")
+
+        monkeypatch.setattr(project_channels, "unpark", unpark)
+        fx.cog.deliver_relayed_message = AsyncMock(side_effect=deliver)
+        await remember_source(fx.store, ULTRA, RANT)
+        resp = await fx.route(
+            [{"project": "eBay", "folder": folders["ebay-bot"], "text": EBAY_PIECE}]
+        )
+        assert resp.status == 202, await resp.text()
+        await asyncio.sleep(0)
+        assert log == ["unpark ebay-bot", "delivered"]
+
     async def test_a_retold_piece_sends_nothing(self, fx: _Fx, folders: dict[str, str]) -> None:
         await remember_source(fx.store, ULTRA, RANT)
         resp = await fx.route(
@@ -512,6 +544,15 @@ class TestFindMain:
         await fx.store.set(
             META_KEY.format(thread_id=707), json.dumps({"parent_thread_id": str(ULTRA)})
         )
+        # Synthetic IDs share one Discord timestamp; make record age deterministic.
+        import aiosqlite
+
+        async with aiosqlite.connect(fx.repo.db_path) as db:
+            await db.executemany(
+                "UPDATE sessions SET created_at = ? WHERE thread_id = ?",
+                [("2026-12-01 09:00:00", EBAY_MAIN), ("2026-12-02 09:00:00", 707)],
+            )
+            await db.commit()
         assert await find_main(fx.store, fx.repo, folders["ebay-bot"]) == EBAY_MAIN
 
     async def test_ultraplans_helpers_are_still_not_mains(self, fx: _Fx, folders) -> None:
@@ -531,6 +572,98 @@ class TestFindMain:
         await fx.repo.save(thread_id=505, session_id="s-505", working_dir=folders["ebay-bot"])
         await take_seat(fx.store, 505, folders["ebay-bot"], since="2026-12-03 09:00:00")
         assert await find_main(fx.store, fx.repo, folders["ebay-bot"]) == 505
+
+    async def _chat(self, fx: _Fx, folder: str, when: str, created_at: str) -> int:
+        """An open chat whose thread was made at ``when`` (UTC) and whose stored
+        record says ``created_at`` (local time, as the database writes it)."""
+        import aiosqlite
+
+        made = dt.datetime.fromisoformat(when).replace(tzinfo=dt.UTC)
+        tid = discord.utils.time_snowflake(made)
+        await fx.repo.save(thread_id=tid, session_id=f"s-{tid}", working_dir=folder)
+        async with aiosqlite.connect(fx.repo.db_path) as db:
+            await db.execute(
+                "UPDATE sessions SET created_at = ? WHERE thread_id = ?", (created_at, tid)
+            )
+            await db.commit()
+        return tid
+
+    @staticmethod
+    def _local(when: str) -> str:
+        made = dt.datetime.fromisoformat(when).replace(tzinfo=dt.UTC).astimezone()
+        return made.replace(tzinfo=None).isoformat(sep=" ", timespec="seconds")
+
+    async def test_a_part_2_takes_its_part_1s_place(self, fx: _Fx, folders) -> None:
+        """7 Dec: Blue Harbor pieces went to a side chat made after part 1 but before part 2."""
+        folder = folders["new-shop"]
+        part1 = await self._chat(
+            fx, folder, "2026-12-01 09:00:00", self._local("2026-12-01 09:00:00")
+        )
+        side = await self._chat(
+            fx, folder, "2026-12-03 09:00:00", self._local("2026-12-03 09:00:00")
+        )
+        part2 = await self._chat(
+            fx, folder, "2026-12-06 09:00:00", self._local("2026-12-06 09:00:00")
+        )
+        await record_continuation(fx.store, part1, part2)
+        await fx.repo.request_close(part1, CloseAuthority.USER_INSTRUCTION)
+        assert side < part2
+        assert await find_main(fx.store, fx.repo, folder) == part2
+
+    async def test_a_handed_off_part_1_is_never_the_main(self, fx: _Fx, folders) -> None:
+        folder = folders["new-shop"]
+        part1 = await self._chat(
+            fx, folder, "2026-12-01 09:00:00", self._local("2026-12-01 09:00:00")
+        )
+        part2 = await self._chat(
+            fx, folder, "2026-12-06 09:00:00", self._local("2026-12-06 09:00:00")
+        )
+        await record_continuation(fx.store, part1, part2)
+        # Part 1 is still open (finishing its last reply): part 2 is still the main.
+        assert await find_main(fx.store, fx.repo, folder) == part2
+        # Even when part 2 has gone too, part 1 does not come back as main.
+        await fx.repo.request_close(part2, CloseAuthority.USER_INSTRUCTION)
+        assert await find_main(fx.store, fx.repo, folder) is None
+        # Seated or not.
+        await take_seat(fx.store, part1, folder, since="2026-12-01 09:00:00")
+        assert await find_main(fx.store, fx.repo, folder) is None
+
+    async def test_age_is_the_threads_real_age(self, fx: _Fx, folders) -> None:
+        """7 Dec 07:55: Blue Harbor's part 1 record had created_at rewritten to 07:36."""
+        folder = folders["new-shop"]
+        real_main = await self._chat(
+            fx, folder, "2026-12-01 09:00:00", self._local("2026-12-07 07:36:00")
+        )
+        side = await self._chat(
+            fx, folder, "2026-12-03 09:00:00", self._local("2026-12-03 09:00:00")
+        )
+        assert side
+        assert await find_main(fx.store, fx.repo, folder) == real_main
+
+    async def test_saved_seats_use_the_real_age_too(self, fx: _Fx, folders) -> None:
+        """Checker, 7 Dec: seats copy the stored created_at, so a rewritten part 1 record
+        gave its part 2 a late seat and the side chat's seat won."""
+        from claude_discord.folder_main import inherit_seat
+
+        folder = folders["new-shop"]
+        rewritten = self._local("2026-12-07 07:36:00")
+        side_made = self._local("2026-12-03 09:00:00")
+        part1 = await self._chat(fx, folder, "2026-12-01 09:00:00", rewritten)
+        side = await self._chat(fx, folder, "2026-12-03 09:00:00", side_made)
+        part2 = await self._chat(
+            fx, folder, "2026-12-06 09:00:00", self._local("2026-12-06 09:00:00")
+        )
+        await take_seat(fx.store, part1, folder, since=rewritten)
+        await take_seat(fx.store, side, folder, since=side_made)
+        await record_continuation(fx.store, part1, part2)
+        await inherit_seat(fx.store, part1, part2, folder)
+        assert await find_main(fx.store, fx.repo, folder) == part2
+        # Without the part 2: the real part 1 is older than the side chat.
+        await fx.store.delete(CONTINUED_KEY.format(thread_id=part1))
+        await fx.repo.request_close(part2, CloseAuthority.USER_INSTRUCTION)
+        await fx.store.delete(SEAT_KEY.format(thread_id=part1))  # drop the moved seat
+        await take_seat(fx.store, part1, folder, since=rewritten)
+        assert await find_main(fx.store, fx.repo, folder) == part1
 
     async def test_ultraplan_takes_no_seat(self, fx: _Fx, folders) -> None:
         hints = await folder_hints(

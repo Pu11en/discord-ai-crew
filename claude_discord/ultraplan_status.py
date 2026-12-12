@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .deck_status import MAX_STATE_BYTES, project_root, waits_on_answer
+from .ultrabuild import dot_of
 from .ultrabuild_progress import closed_unfinished
 from .voice_labels import ULTRAPLAN_LABEL
 
@@ -66,6 +67,14 @@ ICONS = {NEEDS: "🔴", WORKING: "🟢", DONE: "✅"}
 #: A project chat finished their piece and left cards for them (Jog line).
 DONE_WAITING = "🟡"
 HEADINGS = {NEEDS: "Needs you", WORKING: "Working", DONE: "Done"}
+#: The board with dots (q417 A, ``CCDB_JOG_DOTS=on``): 🟢 working, 🟡 needs you,
+#: 🔴 stuck, ⚪ quiet. Stuck facts move out of "Needs you"; "Done" becomes "Quiet".
+DOTS_ENV = "CCDB_JOG_DOTS"
+STUCK = "stuck"
+QUIET = "quiet"
+DOT_GROUPS = (NEEDS, STUCK, WORKING, QUIET)
+DOT_ICONS = {NEEDS: "🟡", STUCK: "🔴", WORKING: "🟢", QUIET: "⚪"}
+DOT_HEADINGS = {NEEDS: "Needs you", STUCK: "Stuck", WORKING: "Working", QUIET: "Quiet"}
 
 
 def enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -140,6 +149,24 @@ class ProjectStatus:
     channel: int | None = None
     #: Its builds paused or stuck on them ("build paused: <title>").
     builds_waiting: list[str] = field(default_factory=list)
+    #: The ``needs`` facts that mean something is stopped (worker stuck, build part
+    #: stopped, build paused or stuck): the dotted board shows them under Stuck.
+    stuck: list[str] = field(default_factory=list)
+    #: Running builds with nothing building or being checked (parts passed or merged,
+    #: waiting on a merge or go-live): its ``working`` fact -> the dotted board's words.
+    builds_done: dict[str, str] = field(default_factory=dict)
+
+    def dot_facts(self, group: str) -> list[str]:
+        """This project's facts under one of the dotted board's groups."""
+        if group == NEEDS:
+            waiting = [self.builds_done[f] for f in self.working if f in self.builds_done]
+            return [f for f in self.needs if f not in self.stuck] + waiting
+        if group == STUCK:
+            return [f for f in self.needs if f in self.stuck]
+        if group == WORKING:
+            return [f for f in self.working if f not in self.builds_done]
+        busy = any(self.dot_facts(g) for g in (NEEDS, STUCK, WORKING))
+        return [] if busy else self.done
 
     @property
     def group(self) -> str | None:
@@ -159,6 +186,8 @@ class Snapshot:
     #: Open Deck cards across every tab; None when there is no Deck.
     cards: int | None = None
     yeses: int = 0
+    #: Known projects with nothing going on (only the dotted board shows them).
+    quiet: list[ProjectStatus] = field(default_factory=list)
 
     def in_group(self, group: str) -> list[ProjectStatus]:
         return [p for p in self.projects if getattr(p, group)]
@@ -267,6 +296,7 @@ def collect(
         pending = info.get("pending", state == "waiting in line")
         if state == "stuck":
             p.needs.append("its worker is stuck")
+            p.stuck.append("its worker is stuck")
         if running:
             p.working.append("worker on it")
         elif pending:
@@ -306,11 +336,16 @@ def collect(
         if state == "running":
             p = project(folder)
             p.working.append(f"building {title} ({merged}/{len(parts)} parts done)")
+            states = [str(x.get("state") or "") for x in parts]
+            if dot_of(state, str(build.get("final") or ""), states) == "🟡":
+                p.builds_done[p.working[-1]] = f"build {title} done, waiting to merge or go live"
             if stopped:
                 p.needs.append(f"{_plural(stopped, 'build part')} stopped")
+                p.stuck.append(p.needs[-1])
         elif state in {"paused", "stuck"}:
             p = project(folder)
             p.needs.append(f"build {state}: {title}")
+            p.stuck.append(p.needs[-1])
             p.builds_waiting.append(f"build {state}: {title}")
         elif state == "finished" and not closed_unfinished(build.get("final_note")):
             ended = _when(build.get("finished_at"))
@@ -351,8 +386,8 @@ def collect(
         if not folder or not isinstance(count, int):
             continue
         total = (total or 0) + count
+        p = project(folder)  # known even at zero cards: the dotted board shows it as quiet
         if count:
-            p = project(folder)
             p.cards += count
             titles = tab.get("titles")
             if isinstance(titles, list):
@@ -368,7 +403,8 @@ def collect(
         (p for p in by_key.values() if p.group is not None),
         key=lambda p: (order[p.group or DONE], p.name.lower()),
     )
-    return Snapshot(projects=projects, cards=total, yeses=len(yes_list))
+    quiet = sorted((p for p in by_key.values() if p.group is None), key=lambda p: p.name.lower())
+    return Snapshot(projects=projects, cards=total, yeses=len(yes_list), quiet=quiet)
 
 
 def _tag(label: str, facts: list[str]) -> list[str]:
@@ -399,6 +435,10 @@ def _fold_bot_parts(by_key: dict[str, ProjectStatus]) -> None:
         home.done.extend(_tag(label, part.done))
         home.titles.extend(_tag(label, part.titles))
         home.builds_waiting.extend(_tag(label, part.builds_waiting))
+        home.stuck.extend(_tag(label, part.stuck))
+        home.builds_done.update(
+            {f"{label}: {k}": f"{label}: {v}" for k, v in part.builds_done.items()}
+        )
         home.finished = home.finished or part.finished
 
 
@@ -454,16 +494,40 @@ def answer_messages(snapshot: Snapshot) -> list[str]:
 _FACT_LIMITS: tuple[int | None, ...] = (None, 80, 40, 0)
 
 
-def _board(snapshot: Snapshot, stamp: str, limit: int | None) -> str:
+def dots_on(env: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if env is None else env).get(DOTS_ENV, "").strip().lower() in _ON
+
+
+def _groups(dots: bool) -> list[tuple[str, str, Any]]:
+    """(icon, heading, facts-of-project) for each board group, in order."""
+    if dots:
+        return [(DOT_ICONS[g], DOT_HEADINGS[g], lambda p, g=g: p.dot_facts(g)) for g in DOT_GROUPS]
+    return [(ICONS[g], HEADINGS[g], lambda p, g=g: getattr(p, g)) for g in (NEEDS, WORKING, DONE)]
+
+
+#: The dotted board's words for a known project with nothing going on.
+NOTHING_GOING_ON = "nothing going on"
+
+
+def _members(snapshot: Snapshot, heading: str, facts_of: Any) -> list[ProjectStatus]:
+    members = [p for p in snapshot.projects if facts_of(p)]
+    return members + snapshot.quiet if heading == DOT_HEADINGS[QUIET] else members
+
+
+def _board(snapshot: Snapshot, stamp: str, limit: int | None, dots: bool = False) -> str:
     out = [f"📋 **What every project is doing** (updated {stamp})"]
-    for group in (NEEDS, WORKING, DONE):
-        members = snapshot.in_group(group)
+    for icon, heading, facts_of in _groups(dots):
+        members = (
+            _members(snapshot, heading, facts_of)
+            if dots
+            else [p for p in snapshot.projects if facts_of(p)]
+        )
         out.append("")
-        out.append(f"{ICONS[group]} **{HEADINGS[group]}**")
+        out.append(f"{icon} **{heading}**")
         if not members:
             out.append("• nothing")
         for p in members:
-            facts = getattr(p, group)
+            facts = facts_of(p) or [NOTHING_GOING_ON]
             out.append(
                 f"• **{_named(p, limit)}**"
                 if limit == 0
@@ -472,25 +536,32 @@ def _board(snapshot: Snapshot, stamp: str, limit: int | None) -> str:
     return "\n".join(out)
 
 
-def board_text(snapshot: Snapshot, *, now: float) -> str:
+def board_text(snapshot: Snapshot, *, now: float, dots: bool | None = None) -> str:
     """The pinned board: needs you / working / done, always in one message.
 
     Every project and every heading stays: when it is too long, facts get shorter,
     then only names are shown, and only past that does a group end with
-    "…and N more (ask "what's running?")".
+    "…and N more (ask "what's running?")". ``dots`` (default ``CCDB_JOG_DOTS``):
+    🟡 needs you / 🔴 stuck / 🟢 working / ⚪ quiet instead.
     """
+    dots = dots_on() if dots is None else dots
+    groups = _groups(dots)
     stamp = dt.datetime.fromtimestamp(now).strftime("%-I:%M %p").lower()
     for limit in _FACT_LIMITS:
-        text = _board(snapshot, stamp, limit)
+        text = _board(snapshot, stamp, limit, dots)
         if len(text) <= MAX_MESSAGE:
             return text
     # Names only is still too long: each group keeps an equal share and says what's left out.
     out = [f"📋 **What every project is doing** (updated {stamp})"]
-    share = (MAX_MESSAGE - len(out[0])) // 3 - 60
-    for group in (NEEDS, WORKING, DONE):
-        members = snapshot.in_group(group)
+    share = (MAX_MESSAGE - len(out[0])) // len(groups) - 60
+    for icon, heading, facts_of in groups:
+        members = (
+            _members(snapshot, heading, facts_of)
+            if dots
+            else [p for p in snapshot.projects if facts_of(p)]
+        )
         out.append("")
-        out.append(f"{ICONS[group]} **{HEADINGS[group]}**")
+        out.append(f"{icon} **{heading}**")
         if not members:
             out.append("• nothing")
             continue

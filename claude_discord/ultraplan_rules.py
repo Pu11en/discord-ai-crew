@@ -11,11 +11,28 @@ instantly, with no model in the path. Only free-form talk goes to a sorter.
   guessed.
 - **Spoken card answers** (7 Dec 2026, :mod:`spoken_cards`): "Six twenty seven,
   yes.", "four nine four A", "A for five o two", "620 seen" (an info card he read),
-  "677 no" (skip it for now: the card is deferred). A message that is nothing but
-  those is handled here like typed answers. Inside a longer voice message,
-  :meth:`FixedRules.answers_inside` writes them before the sorter runs, and the
-  sorter is told to leave those words out; there, a "yes", "seen" or "no" only
-  counts for a card still waiting on them, and a letter only one the card offers.
+  "677 no" (skip it for now: the card is deferred). ONLY a message that is nothing
+  but those is handled here, like typed answers. Inside a longer voice message the
+  fixed rules save nothing and leave out none of their words: no rule can tell an
+  answer from talk about one ("I did not say question six forty yes"), so the sorter
+  passes the words on and the chat that reads the whole message (Atlas, or the card's
+  project) answers the card. A message that names one card twice with two different
+  answers ("640 A, 640 B") saves nothing either.
+- **Short answer words** (9 Dec 2026, q647-q652, ``CCDB_SPOKEN_ANSWER_WORDS``, off by
+  default): "six two seven, quiet" picks the choice whose bold first word is
+  **Quiet**; "skip six two seven" defers it; "your call six two seven" takes its pick;
+  "explain six two seven" / "show me six two seven" save nothing and ask the card's
+  project chat to rewrite it simpler / make a small picture of it; "yes except six two
+  seven and six three oh" takes the pick on every other open question card of that
+  tab. Cards about money, publishing, sending, deleting or a client stay open there
+  (the plan-mode rule): he says those themselves. Same safety rule as above: only a
+  message that is nothing but these.
+- **Trying and a short read-back** (9 Dec 2026, q653 A and q651 B,
+  ``CCDB_TRYING_READBACK``, off by default): "six two seven A, trying" saves A and marks
+  the card trying; it comes back open in 3 days (:mod:`trying_cards`). The reply after a
+  round of answers says only how many were saved ("Saved 6 answers.") and names just the
+  answers the bot was not sure about (a choice word fixed through the voice mix-up
+  list) and anything that went wrong.
 - **Stop / pause** ("stop the email one", "pause Acme gaming", "stop
   everything"): stops only the named project's work, or all work including
   builds; each keeps its work so far. **Go on** ("go on", "resume everything")
@@ -41,6 +58,7 @@ Off unless ``CCDB_ULTRAPLAN_FIXED_RULES=on``.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import os
@@ -50,12 +68,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import spoken_cards, ultraplan_switches
+from . import spoken_cards, trying_cards, ultraplan_switches
 from .ultraplan import new_project_name
 
 logger = logging.getLogger(__name__)
 
 ENV = "CCDB_ULTRAPLAN_FIXED_RULES"
+#: The short answer words (choice words, "yes except", skip / your call / explain / show me).
+WORDS_ENV = "CCDB_SPOKEN_ANSWER_WORDS"
 _ON = frozenset({"1", "on", "true", "yes"})
 #: How many handled message ids are remembered (a catch-up never reaches further back).
 MAX_HANDLED = 2000
@@ -67,6 +87,10 @@ DELIVER_TIMEOUT = 20.0
 
 def enabled(env: Mapping[str, str] | None = None) -> bool:
     return (env if env is not None else os.environ).get(ENV, "").strip().lower() in _ON
+
+
+def words_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return (env if env is not None else os.environ).get(WORDS_ENV, "").strip().lower() in _ON
 
 
 # -- reading the words ----------------------------------------------------------
@@ -85,6 +109,38 @@ YES = spoken_cards.YES
 SEEN = spoken_cards.SEEN
 #: "677 no": skip it for now; the card is deferred, never answered.
 DEFER = spoken_cards.DEFER
+#: "explain 627" / "show me 627": asked of the card's chat; nothing is saved.
+EXPLAIN = spoken_cards.EXPLAIN
+SHOW_ME = spoken_cards.SHOW_ME
+#: What their request asks the card's project chat to do.
+ASKS = {
+    EXPLAIN: (
+        '💬 the owner said "explain {number}" in Ultraplan about card {number} ("{title}"). '
+        "Rewrite that card simpler, with an example from their own stuff: same card, marked "
+        "updated. Change nothing else."
+    ),
+    SHOW_ME: (
+        '🖼️ the owner said "show me {number}" in Ultraplan about card {number} ("{title}"). '
+        "Make a small picture of it and put it inside the card (the card's image). "
+        "Change nothing else."
+    ),
+}
+_ASKED_LINES = {
+    EXPLAIN: "💬 Card {number} ({project}): asked its chat to explain it more simply.",
+    SHOW_ME: "🖼️ Card {number} ({project}): asked its chat for a small picture of it.",
+}
+#: A card "yes except" never answers: it touches money, publishing, sending, deleting or
+#: a client (plan-mode: those stay open until he says them). Read from its title, its
+#: level reason and the text of its pick.
+_HIS_OWN_YES = re.compile(
+    r"\$|\b(?:money|pay|pays|paid|paying|payment|cost|costs|spend|spends|spent|spending"
+    r"|price|prices|pricing|priced|bill|bills|billing|budget|dollars?|credits?|invoices?"
+    r"|subscriptions?|fees?|send|sends|sending|sent|emails?|emailing|emailed|publish\w*"
+    r"|public|go(?:es)?\s+live|client\w*|customer\w*|delet\w*)\b",
+    re.IGNORECASE,
+)
+#: Card states "yes except" answers (a deferred card waits for later, as he said).
+_YES_EXCEPT_STATES = frozenset({"open", "reopened"})
 #: Card states that still wait on them (a spoken yes/seen/no inside a rant needs one).
 WAITING = frozenset({"open", "reopened", "deferred"})
 _GAP = re.compile(r"\s*(?:,|;|\.|&|\band\b|\n)*\s*")
@@ -94,6 +150,10 @@ _GAP = re.compile(r"\s*(?:,|;|\.|&|\band\b|\n)*\s*")
 class Answer:
     card: str  #: ``q372``
     options: tuple[str, ...]  #: ``("A",)`` or several
+    #: "six two seven A, trying": marked trying, the card comes back (``trying_cards``).
+    trying: bool = False
+    #: Why the bot is not sure of it ('"Rigil" as Rigel'); ``""`` when it is.
+    doubt: str = ""
 
 
 def parse_answers(text: str) -> list[Answer] | None:
@@ -124,22 +184,77 @@ def parse_answers(text: str) -> list[Answer] | None:
             at = gap.end()
     merged: dict[str, Answer] = {}
     for answer in out:
-        merged[answer.card] = answer  # the same card twice: the later answer wins
+        if merged.setdefault(answer.card, answer).options != answer.options:
+            return None  # "640 A, 640 B": which one? Nothing is saved; the chat asks
     return list(merged.values()) or None
 
 
-def parse_spoken(text: str) -> list[Answer] | None:
+def parse_spoken(
+    text: str,
+    *,
+    exists: spoken_cards.Exists | None = None,
+    choices: spoken_cards.Choices | None = None,
+    verbs: bool = False,
+    trying: bool = False,
+) -> list[Answer] | None:
     """The answers when a short message is nothing but spoken card answers
-    ("Six twenty seven, yes.", "yes to six twenty-two")."""
-    found = spoken_cards.only_answers(text)
+    ("Six twenty seven, yes.", "yes to six twenty-two"). ``exists`` (is this card on
+    the Deck?) lets a spoken 4-digit number answer its card ("ten eighty one A");
+    ``choices`` and ``verbs`` read the short answer words, ``trying`` "six two seven A,
+    trying" (``spoken_cards``)."""
+    found = spoken_cards.only_answers(
+        text, exists=exists, choices=choices, verbs=verbs, trying=trying
+    )
     if not found:
         return None
-    return [Answer(card=s.card, options=s.options) for s in found]
+    return [_answer(s) for s in found]
+
+
+def _answer(spoken: spoken_cards.Spoken) -> Answer:
+    return Answer(spoken.card, spoken.options, trying=spoken.trying, doubt=spoken.doubt)
+
+
+def readback(answers: Sequence[Answer], lines: Sequence[str], *, back: dt.date) -> list[str]:
+    """The short reply after a round of answers (q651 B: "only the ones I'm not sure
+    about"): how many were saved, which are marked trying and when they come back (on
+    *back*), each answer the bot was not sure about, then every line about something
+    that went wrong. ``lines`` are :meth:`FixedRules._write_cards`' (one per answer)."""
+    saved = 0
+    trying: list[str] = []
+    unsure: list[str] = []
+    other: list[str] = []
+    for answer, line in zip(answers, lines, strict=False):
+        if not line.startswith(("✅", "⏭️")):
+            other.append(line)
+            continue
+        saved += 1
+        if not line.startswith("✅"):
+            continue
+        if answer.trying:
+            trying.append(answer.card[1:])
+        if answer.doubt:
+            unsure.append(
+                f"🤔 {line.removeprefix('✅ ')}: I heard {answer.doubt}. "
+                "Say it again if that's wrong."
+            )
+    out = list(unsure) + other + list(lines[len(answers) :])
+    if not saved:
+        return out
+    head = f"Saved {saved} answer{'s' if saved != 1 else ''}."
+    if trying:
+        head += (
+            f" Card {trying[0]} is marked trying: it comes back {trying_cards.when(back)}."
+            if len(trying) == 1
+            else f" Cards {_and_list(trying)} are marked trying: they come back "
+            f"{trying_cards.when(back)}."
+        )
+    return [head, *out]
 
 
 @dataclass(frozen=True)
 class Inside:
-    """Card answers found inside a longer message (:meth:`FixedRules.answers_inside`)."""
+    """What the fixed rules did with a message at the sorter's turn
+    (:meth:`FixedRules.answers_inside`)."""
 
     lines: list[str]  #: what to say in Ultraplan (empty for a repeat)
     #: Their words for each answer written on the Deck: the sorter leaves them out.
@@ -258,6 +373,167 @@ def pretty(folder: str) -> str:
     return words[:1].upper() + words[1:] if words else folder
 
 
+def _and_list(items: Sequence[str]) -> str:
+    """``627, 630 and 641``."""
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _needs_his_own_yes(card: Mapping[str, object], pick: str) -> bool:
+    """A card about money, publishing, sending, deleting or a client: never answered by
+    "yes except" (its title, its level reason or its pick's text says so)."""
+    said = [card.get("title"), card.get("levelReason")]
+    options = card.get("options")
+    for option in options if isinstance(options, list) else []:
+        if isinstance(option, dict) and option.get("k") == pick:
+            said.append(option.get("text"))
+    return any(isinstance(t, str) and _HIS_OWN_YES.search(t) for t in said)
+
+
+# -- crew names (q376 A, 9 Dec 2026) -------------------------------------------------
+
+#: A message that starts with a project's crew name goes there with no sorter.
+CREW_ENV = "CCDB_ULTRAPLAN_CREW_ROUTING"
+#: Longer messages are read whole by the sorter (a rant drifts between projects).
+CREW_MAX_CHARS = 1500
+#: Words he may say before the crew name ("Hey Vega, ...", "For Castor, yes").
+_LEAD_WORDS = frozenset(
+    {"hey", "hi", "hello", "yo", "ok", "okay", "so", "and", "also", "for", "oh", "um", "uh"}
+)
+_MAX_LEAD = 3
+_TOKEN = re.compile(r"[a-z0-9][a-z0-9']*")
+#: Where a new sentence starts: after . ! ? … (and any closing quote) or a line break.
+_NEXT_SENTENCE = re.compile(r"[.!?…]+[\"'”’)\]]*\s+|\n\s*")
+
+
+class _Named(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def folder(self) -> str: ...
+
+
+def crew_routing_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return (env if env is not None else os.environ).get(CREW_ENV, "").strip().lower() in _ON
+
+
+#: A mishearing addresses the project only with a pause after it ("Rigil, ..."):
+#: several are people's names too ("Rigil called me today").
+_PAUSE = re.compile(r"\s*[,:;.!?\-–—]")
+
+
+def _lead_crew(sentence: str) -> tuple[str, int] | None:
+    """(crew word, where it ends) when *sentence* starts with one or a listed mishearing
+    of one (``voice_labels.heard_as``), after at most a few lead words."""
+    from .voice_labels import heard_as
+
+    words = sentence.translate(_SAME).lower()
+    for n, found in enumerate(_TOKEN.finditer(words)):
+        said = found.group()
+        word = heard_as(said) if "'" not in said else None  # "Vega's" isn't the name
+        if word is not None:
+            if word != said and not _PAUSE.match(words, found.end()):
+                return None
+            return word, found.end()
+        if said not in _LEAD_WORDS or n >= _MAX_LEAD:
+            return None
+    return None
+
+
+def _same(text: str) -> str:
+    return " ".join(text.translate(_SAME).lower().split()).rstrip("!.?… ")
+
+
+def crew_pieces(
+    text: str,
+    projects: Sequence[_Named],
+    crews: Mapping[str, str],
+    *,
+    recent: Sequence[str] = (),
+    on_deck: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Their message as sorter pieces when it starts with a project's crew name; ``None``
+    when anything is unclear (the sorter's turn, as before).
+
+    Each sentence that starts with a crew name (``crews``: lowercase folder name ->
+    word, ``folder_labels.crew_words``) or a listed mishearing starts that project's
+    piece; the sentences after it go with it, in their words. Things named in a crew
+    sentence are what it is about (the sorter's own rule). Unclear, so ``None``: the
+    first sentence has no crew name; a word no project (or two) holds; Atlas (the bot
+    itself); a crew name with nothing after it; a correction ("no wait"); the same
+    words as a recent message (said again: Atlas checks it); a later sentence naming
+    another project; a number that is (or, with no ``on_deck``, may be) a card; a long
+    message.
+    """
+    from .spoken_cards import numbers
+    from .ultraplan_sorters import _named_in, _spoken_names, leans_on_previous
+    from .voice_labels import ULTRAPLAN_LABEL, aliases_for
+
+    if not text.strip() or len(text) > CREW_MAX_CHARS or leans_on_previous(text):
+        return None
+    if any(_same(text) == _same(old) for old in recent):
+        return None
+    cards = numbers(text)
+    if cards and (on_deck is None or any(on_deck(card) for card in cards)):
+        return None
+    by_word: dict[str, dict[str, _Named]] = {}
+    for project in projects:
+        folder = os.path.normpath(project.folder)
+        word = crews.get(os.path.basename(folder).lower(), "").strip().lower()
+        if word and word != ULTRAPLAN_LABEL:
+            by_word.setdefault(word, {})[folder] = project
+    starts = [0, *(m.end() for m in _NEXT_SENTENCE.finditer(text) if m.end() < len(text))]
+    runs: list[tuple[_Named, int]] = []  # (project, where its words start)
+    rest: list[tuple[_Named, str]] = []  # sentences without a crew name, by run
+    for at, start in enumerate(starts):
+        sentence = text[start : starts[at + 1] if at + 1 < len(starts) else len(text)]
+        lead = _lead_crew(sentence)
+        if lead is None:
+            if not runs:
+                return None
+            rest.append((runs[-1][0], sentence))
+            continue
+        word, end = lead
+        holders = list(by_word.get(word, {}).values())
+        after = sentence[end:]
+        if len(holders) != 1 or not re.search(r"[a-z0-9]", after.lower()):
+            return None
+        if leans_on_previous(after):
+            return None
+        if not runs or runs[-1][0] is not holders[0]:
+            runs.append((holders[0], start))
+    # A sentence of their with no crew name that names another project: the sorter's.
+    bot_words = {ULTRAPLAN_LABEL, *aliases_for(ULTRAPLAN_LABEL), "ultraplan"}
+    for owner, sentence in rest:
+        for project in projects:
+            if os.path.normpath(project.folder) == os.path.normpath(owner.folder):
+                continue
+            names = set(_spoken_names(project, crews))  # type: ignore[arg-type]
+            word = crews.get(os.path.basename(os.path.normpath(project.folder)).lower(), "")
+            names |= set(aliases_for(word.strip().lower()))
+            if any(_named_in(sentence, name) for name in names):
+                return None
+        if any(_named_in(sentence, name) for name in bot_words):
+            return None
+    pieces: dict[str, dict[str, Any]] = {}
+    for at, (project, start) in enumerate(runs):
+        end = runs[at + 1][1] if at + 1 < len(runs) else len(text)
+        words = text[start:end].strip()
+        folder = os.path.normpath(project.folder)
+        if folder in pieces:
+            pieces[folder]["text"] += "\n…\n" + words
+            continue
+        pieces[folder] = {
+            "project": project.name,
+            "folder": folder,
+            "text": words,
+            "card": None,
+            "choices": [],
+            "small": False,
+        }
+    return list(pieces.values()) or None
+
+
 # -- where things go ------------------------------------------------------------
 
 
@@ -281,7 +557,9 @@ class Cards(Protocol):
 
     def answer_card(self, hit: CardHit, options: Sequence[str], note: str) -> None: ...
 
-    # Optional: ``defer_card(hit, note)`` marks a card "skip for now" ("677 no").
+    # Optional: ``defer_card(hit, note)`` marks a card "skip for now" ("677 no");
+    # ``card(card)`` -> ``(session, card dict, folder)`` gives a card's choice words and
+    # ``tab_cards(folder)`` -> ``[(session, card dict)]`` its tab ("yes except").
 
 
 #: ``new_project("q601")`` -> the line to say (``None`` = nothing to say).
@@ -367,6 +645,8 @@ class FixedRules:
         self.new_project: NewProjectFn | None = None
         #: The instance's on/off switches ("turn off recording"); none by default.
         self.switches: list[ultraplan_switches.Switch] = []
+        #: Today's date (when a tried card comes back); a test sets a fake clock.
+        self.today: Callable[[], dt.date] = trying_cards.today
         self._load()
 
     # -- memory ------------------------------------------------------------------
@@ -442,7 +722,29 @@ class FixedRules:
             finally:
                 self._busy.discard(key)
             return Handled([line])
-        answers = (parse_answers(text) or parse_spoken(text)) if self.cards is not None else None
+        words = words_enabled()
+        short = trying_cards.enabled()
+        answers = (
+            (
+                parse_answers(text)
+                or parse_spoken(
+                    text,
+                    exists=self._on_deck,
+                    choices=self._choice_words if words else None,
+                    verbs=words,
+                    trying=short,
+                )
+            )
+            if self.cards is not None
+            else None
+        )
+        kept = (
+            spoken_cards.yes_except(text, exists=self._on_deck)
+            if answers is None and words and self.cards is not None
+            else None
+        )
+        if kept is not None:
+            return await self._handle_yes_except(kept, key)
         command = parse_command(text) if answers is None else None
         if answers is None and command is None:
             return None
@@ -456,6 +758,8 @@ class FixedRules:
                     if self.seen(key):
                         return Handled([], repeat=True)
                     lines = self._write_cards(answers, key)
+                if short:
+                    lines = readback(answers, lines, back=trying_cards.come_back(self.today()))
                 lines += await self._tell(key)
             else:
                 assert command is not None
@@ -470,13 +774,22 @@ class FixedRules:
         return Handled(lines)
 
     async def answers_inside(self, text: str, *, key: str) -> Inside:
-        """Spoken card answers inside a longer message (the sorter's turn): each one a
-        card still waiting on them confirms (or a letter the card offers) is written and
-        its project's worker told, once per message. Returns the lines to say and their
-        words for each written answer, which the sorter then leaves out."""
+        """The sorter's turn with a message: one that is nothing but spoken card answers
+        (it came in past :meth:`handle`, e.g. a catch-up) is written here, each answer a
+        card still waiting on them confirms (or a letter the card offers), once per
+        message. From any longer message nothing is written and no words are left out:
+        an answer inside talk is the sorter's to pass on, never the fixed rules' to save."""
         if self.cards is None:
             return Inside([], [])
-        found = spoken_cards.find(text, strict=True)
+        words = words_enabled()
+        short = trying_cards.enabled()
+        found = spoken_cards.find(
+            text,
+            exists=self._on_deck,
+            choices=self._choice_words if words else None,
+            verbs=words,
+            trying=short,
+        )
         if not found:
             return Inside([], [])
         mine = f"inside:{key}"
@@ -502,15 +815,147 @@ class FixedRules:
             return Inside([], handled)
         self._busy.add(mine)
         try:
-            answers = [Answer(s.card, s.options) for s, _ in usable]
+            answers = [_answer(s) for s, _ in usable]
             async with self._cards_lock:
                 if self.seen(mine):
                     return Inside([], handled)
                 lines = self._write_cards(answers, mine)
+            if short:
+                lines = readback(answers, lines, back=trying_cards.come_back(self.today()))
             lines += await self._tell(mine)
         finally:
             self._busy.discard(mine)
         return Inside(lines, handled)
+
+    def _on_deck(self, card: str) -> bool:
+        """Is *card* on any Deck tab? (How a spoken 4-digit number is told from talk.)"""
+        if self.cards is None:
+            return False
+        try:
+            return bool(self.cards.find_card(card))
+        except Exception:
+            logger.warning("Ultraplan fixed rules: Deck unreadable", exc_info=True)
+            return False
+
+    def _choice_words(self, card: str) -> dict[str, str]:
+        """*card*'s choice words (``{"quiet": "A"}``): the bold first word of each choice."""
+        get = getattr(self.cards, "card", None)
+        if get is None:
+            return {}
+        try:
+            found = get(card)
+        except Exception:
+            logger.warning("Ultraplan fixed rules: Deck unreadable", exc_info=True)
+            return {}
+        if not found:
+            return {}
+        options = found[1].get("options")
+        return spoken_cards.choice_words(options if isinstance(options, list) else [])
+
+    async def _handle_yes_except(self, kept: tuple[str, ...], key: str) -> Handled:
+        """ "yes except six two seven and six three oh": once per message."""
+        if self.seen(key) or key in self._busy:
+            self._retry_owed(skip=key)
+            return Handled([], repeat=True)
+        self._busy.add(key)
+        try:
+            async with self._cards_lock:
+                if self.seen(key):
+                    return Handled([], repeat=True)
+                lines = self._yes_except(kept, key)
+            if key in self._open:
+                lines += await self._tell(key)
+            else:
+                self._mark(key)
+        finally:
+            self._busy.discard(key)
+        self._retry_owed(skip=key)
+        return Handled(lines)
+
+    def _yes_except(self, kept: tuple[str, ...], key: str) -> list[str]:
+        """The pick on every open question card of the named cards' tab, except the named
+        ones and cards he must say themselves (money, publishing, sending, deleting, client).
+        One summary line, not one per card (the caller holds the cards lock)."""
+        assert self.cards is not None
+        named = _and_list([c[1:] for c in kept])
+        folders: dict[str, str] = {}
+        for card in kept:
+            try:
+                hits = self.cards.find_card(card)
+            except Exception:
+                logger.warning("Ultraplan fixed rules: Deck unreadable", exc_info=True)
+                return ["⚠️ I couldn't read the Deck just now; say it again in a minute."]
+            if not hits:
+                return [f"❓ Card {card[1:]} isn't on any Deck tab; nothing was changed."]
+            if len({h.folder for h in hits}) > 1:
+                tabs = " and ".join(pretty(h.folder) for h in hits)
+                return [
+                    f"❓ Card {card[1:]} is on two tabs ({tabs}); say which, nothing was changed."
+                ]
+            folders[card] = hits[0].folder
+        if len(set(folders.values())) > 1:
+            tabs = " and ".join(pretty(f) for f in dict.fromkeys(folders.values()))
+            return [
+                f"❓ Cards {named} are on different tabs ({tabs}); "
+                "say one tab's cards, nothing was changed."
+            ]
+        folder = next(iter(folders.values()))
+        listing = getattr(self.cards, "tab_cards", None)
+        if listing is None:
+            return ['❓ "Yes except" isn\'t possible on this Deck; say each card.']
+        try:
+            tab = listing(folder)
+        except Exception:
+            logger.warning("Ultraplan fixed rules: Deck unreadable", exc_info=True)
+            return ["⚠️ I couldn't read the Deck just now; say it again in a minute."]
+        from .deck_status import is_info_card
+
+        picks: list[Answer] = []
+        held: list[str] = []
+        seen: set[str] = set(kept)
+        for _session, card in tab:  # newest session first, like ``find_card``
+            card_id = str(card.get("id") or "")
+            if not card_id or card_id in seen:
+                continue
+            seen.add(card_id)
+            if card.get("status") not in _YES_EXCEPT_STATES or is_info_card(card):
+                continue
+            rec = card.get("rec")
+            pick = rec.get("option") if isinstance(rec, dict) else None
+            if not isinstance(pick, str) or not pick:
+                continue
+            if _needs_his_own_yes(card, pick):
+                held.append(card_id[1:])
+                continue
+            picks.append(Answer(card_id, (YES,)))
+        said = self._write_cards(picks, key) if picks else []
+        record = self._open.get(key) or {"cards": {}}
+        took = [
+            f"{a.card[1:]} → {record['cards'][a.card]['said'].split()[-1]}"
+            for a in picks
+            if isinstance(record["cards"].get(a.card), dict)
+            and record["cards"][a.card].get("state") in ("saved", START, STARTED)
+        ]
+        project = pretty(folder)
+        lines = (
+            [
+                f"✅ Took my pick on {len(took)} card{'s' if len(took) != 1 else ''} "
+                f"in {project}: {', '.join(took)}."
+            ]
+            if took
+            else [f"✅ Nothing else open in {project} to say yes to."]
+        )
+        lines += [line for line in said if not line.startswith("✅")]
+        still = f"⏸️ Still open: {named} (you named {'them' if len(kept) > 1 else 'it'})"
+        if held:
+            needs = "needs" if len(held) == 1 else "need"
+            still += (
+                f"; {_and_list(held)} {needs} your own yes (money, sending, deleting or a client)"
+            )
+        lines.append(still + ".")
+        if picks:
+            self.note_project(folder)
+        return lines
 
     @staticmethod
     def _order(key: str) -> int | None:
@@ -536,6 +981,11 @@ class FixedRules:
             done = record["cards"].get(answer.card)
             if isinstance(done, dict) and done.get("state") == "deferred":
                 lines.append(f"⏭️ Card {number} skipped for now ({pretty(done['folder'])})")
+                continue
+            if isinstance(done, dict) and done.get("state") == "asked":
+                lines.append(
+                    _ASKED_LINES[done["verb"]].format(number=number, project=pretty(done["folder"]))
+                )
                 continue
             if isinstance(done, dict) and done.get("state") in ("saved", START, STARTED):
                 lines.append(
@@ -568,6 +1018,19 @@ class FixedRules:
                 record["cards"][answer.card] = {"state": "none"}
                 continue
             hit = hits[0]
+            if answer.options in ((EXPLAIN,), (SHOW_ME,)):
+                # A request, never an answer: the card's chat is asked (in _tell).
+                verb = answer.options[0]
+                record["cards"][answer.card] = {
+                    "state": "asked",
+                    "verb": verb,
+                    "folder": hit.folder,
+                    "ask": ASKS[verb].format(number=number, title=hit.title or "no title"),
+                }
+                self._save()
+                lines.append(_ASKED_LINES[verb].format(number=number, project=pretty(hit.folder)))
+                self.note_project(hit.folder)
+                continue
             if answer.options == (DEFER,):
                 lines.append(self._defer(hit, number, record, key))
                 continue
@@ -605,10 +1068,14 @@ class FixedRules:
                 self._card_by[answer.card] = max(order, before or 0)
             record["cards"][answer.card] = {"state": "writing", "folder": hit.folder}
             self._save()
+            back = trying_cards.come_back(self.today())
+            note = (
+                trying_cards.saved_note(letters, back)
+                if answer.trying
+                else f"From your message in Ultraplan: {letters}."
+            )
             try:
-                self.cards.answer_card(
-                    hit, answer.options, f"From your message in Ultraplan: {letters}."
-                )
+                self.cards.answer_card(hit, answer.options, note)
             except Exception as exc:
                 logger.warning(
                     "Ultraplan fixed rules: card %s not written", answer.card, exc_info=True
@@ -637,9 +1104,30 @@ class FixedRules:
                 "said": f"{answer.card} {letters}",
             }
             self._save()
-            lines.append(f"✅ Card {number} → {letters} ({pretty(hit.folder)})")
+            line = f"✅ Card {number} → {letters} ({pretty(hit.folder)})"
+            problem = self._mark_trying(hit, back) if answer.trying else None
+            if problem is not None:
+                line = (
+                    f"⚠️ Card {number} → {letters} ({pretty(hit.folder)}) is saved, but not "
+                    f"marked trying ({problem}); it won't come back by itself."
+                )
+            lines.append(line)
             self.note_project(hit.folder)
         return lines
+
+    def _mark_trying(self, hit: CardHit, back: dt.date) -> str | None:
+        """Mark a just-answered card trying until *back*; why not, or ``None`` when done."""
+        patch = getattr(self.cards, "patch_card", None)
+        if patch is None:
+            return "this Deck can't mark it"
+        try:
+            patch(Path(hit.session), trying_cards.mark_fields(hit.card, back))
+        except Exception as exc:
+            logger.warning(
+                "Ultraplan fixed rules: card %s not marked trying", hit.card, exc_info=True
+            )
+            return str(exc)[:120] or "the Deck refused it"
+        return None
 
     def _defer(self, hit: CardHit, number: str, record: dict[str, Any], key: str) -> str:
         """ "677 no": the card waits for later (deferred), no answer is written."""
@@ -663,20 +1151,21 @@ class FixedRules:
         self._save()
         return f"⏭️ Card {number} skipped for now ({pretty(hit.folder)})"
 
-    def _owed(self, key: str) -> dict[str, list[str]]:
-        """Per folder, this message's answers its worker still needs: saved, and still the
-        card's newest answer (a newer message's answer replaces it)."""
+    def _owed(self, key: str) -> dict[str, list[dict[str, Any]]]:
+        """Per folder, what this message still owes its worker: answers saved and still
+        the card's newest (a newer message's answer replaces it), and requests asked
+        ("explain 627")."""
         record = self._open.get(key) or {"cards": {}, "told": []}
         order = self._key_order(key)
-        by_folder: dict[str, list[str]] = {}
+        by_folder: dict[str, list[dict[str, Any]]] = {}
         for card, done in record["cards"].items():
-            if not isinstance(done, dict) or done.get("state") != "saved":
+            if not isinstance(done, dict) or done.get("state") not in ("saved", "asked"):
                 continue
             newest = self._card_by.get(card)
-            if order is not None and newest is not None and newest != order:
+            if done["state"] == "saved" and order is not None and newest not in (None, order):
                 continue
-            by_folder.setdefault(done["folder"], []).append(done["said"])
-        return {f: said for f, said in by_folder.items() if f not in record["told"]}
+            by_folder.setdefault(done["folder"], []).append(done)
+        return {f: owed for f, owed in by_folder.items() if f not in record["told"]}
 
     async def _deliver(self, folder: str, words: str, key: str) -> bool:
         """Hand words to a worker, ``False`` when it did not take them in time."""
@@ -701,12 +1190,16 @@ class FixedRules:
         for card, done in list(record["cards"].items()):
             if isinstance(done, dict) and done.get("state") == START:
                 lines += await self._start_project(card, done)
-        for folder, said in self._owed(key).items():
+        for folder, owed in self._owed(key).items():
             if (key, folder) in self._telling:
                 continue
             self._telling.add((key, folder))
+            said = [d["said"] for d in owed if d["state"] == "saved"]
+            asks = [d["ask"] for d in owed if d["state"] == "asked"]
             try:
-                words = CARD_WORDS.format(answers=", ".join(said))
+                words = "\n\n".join(
+                    ([CARD_WORDS.format(answers=", ".join(said))] if said else []) + asks
+                )
                 ok = await self._deliver(folder, words, f"cards:{key}:{folder}")
             finally:
                 self._telling.discard((key, folder))

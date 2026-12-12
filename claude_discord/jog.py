@@ -9,9 +9,18 @@ notice becomes a short card instead of the technical "Done" line:
   through the goal-card API: ``about``, ``now``, ``add_done``, ``next``),
 - the next-step choices (the goal card's ``choices``, a few short lines),
 - how many Deck cards wait on the person (read-only from ``CCDB_DECK_HOME``),
+- the Discord Bot's own main chat and Ultraplan only (``CCDB_DECISIONS_JOG=on``): how
+  many of the owner's yeses are not built yet (build decisions still decided or building, from
+  the decision store), and new answers nobody has sorted yet, on their own line (q886 A),
 - Ultraplan only: a status line, every busy project with 🟢 and every project chat
   that finished their piece lately with 🟡 (cards wait) or ✅, or "⚪ Nothing running
   right now" when the live data was read and nothing runs (The owner, 5 Dec),
+- with ``CCDB_JOG_BY_FOLDER=on``, every chat (not only Ultraplan): the folder he
+  just talked about in full, then one short line per other folder with something
+  going on, under "Your other folders" (The owner, 5 Dec, picture A "Spotlight"); a
+  chat or helper shows only under its own working folder,
+- with ``CCDB_JOG_CLAUDE_USE=on``, today's Claude use in one line, a bold warning at
+  70%, and a note when one project uses far more than normal (see claude_use),
 - links to the Deck (``CCDB_DECK_URL`` for the computer, ``CCDB_DECK_PHONE_URL``),
 - the old technical line, small, at the bottom.
 
@@ -54,6 +63,24 @@ RUNNING = "🟢"
 NOTHING_RUNNING = "⚪ **Nothing running right now**"
 #: Lines that already carry their own dot (a finished project: 🟡 cards wait, ✅ done).
 _DOTS = ("🟡", "✅", "🔴", RUNNING)
+#: Jog grouped by folder (picture A), off unless the instance turns it on.
+BY_FOLDER_ENV = "CCDB_JOG_BY_FOLDER"
+#: The heading over the other folders' one-line entries.
+OTHER_FOLDERS = "**Your other folders:**\n"
+
+
+def by_folder(env: Mapping[str, str] | None = None) -> bool:
+    values = os.environ if env is None else env
+    return values.get(BY_FOLDER_ENV, "").strip().lower() in _TRUE
+
+
+def _folder_line(line: str) -> str:
+    """One other folder: ``🟡 **Acme email (Vega)** · needs you: Go live?``."""
+    first = line.split("\n", 1)[0]
+    dot = next((d for d in _DOTS if first.startswith(d)), RUNNING)
+    rest = first[len(dot) :].strip() if first.startswith(dot) else first
+    name, sep, fact = rest.partition(": ")
+    return f"{dot} **{_plain(name)}**" + (f" · {_plain(fact)}" if sep else "")
 
 
 def _dotted(line: str) -> str:
@@ -134,6 +161,17 @@ class JogFacts:
     status_read: bool = False
     #: Next-step choices the person could pick (the goal card's ``choices``).
     choices: tuple[str, ...] = ()
+    #: Build decisions still decided or building (q886 A); None = not shown here.
+    yeses_open: int | None = None
+    #: Answered cards waiting to be sorted (build / preference / info / deferred).
+    yeses_unsorted: int = 0
+    #: ``busy`` holds one line per other folder (Jog by folder, picture A).
+    by_folder: bool = False
+    #: Jog by folder: other chats and helpers running in this chat's own folder.
+    here: tuple[str, ...] = ()
+    #: Today's Claude use in one line (``CCDB_JOG_CLAUDE_USE=on``, see claude_use);
+    #: written by the bot, not the agent, so it may carry its own bold warning.
+    claude_use: str = ""
 
 
 def _plain(text: str) -> str:
@@ -162,6 +200,10 @@ async def gather_jog_facts(
     crew: str = "",
     crews: Mapping[str, str] | None = None,
     more_choices: tuple[str, ...] = (),
+    yeses_open: int | None = None,
+    yeses_unsorted: int = 0,
+    by_folder: bool = False,
+    here: tuple[str, ...] = (),
 ) -> JogFacts:
     """Read the folder, the Deck count (off the event loop) and the goal card's story.
 
@@ -197,6 +239,23 @@ async def gather_jog_facts(
         busy=busy,
         waiting_all=waiting_all,
         status_read=status_read,
+        yeses_open=yeses_open,
+        yeses_unsorted=yeses_unsorted,
+        by_folder=by_folder,
+        here=here,
+        claude_use=await _claude_use_line(crews),
+    )
+
+
+async def _claude_use_line(crews: Mapping[str, str] | None) -> str:
+    """Today's Claude use (The owner, 9 Dec), or "" when off or unreadable."""
+    from . import claude_use  # it uses this module's text helpers
+
+    if not claude_use.enabled():
+        return ""
+    db_path, logs_root, state_path = claude_use.paths_from_env()
+    return await claude_use.jog_line(
+        db_path=db_path, logs_root=logs_root, state_path=state_path, crews=crews
     )
 
 
@@ -218,6 +277,17 @@ def _waiting_line(facts: JogFacts) -> str | None:
     return None
 
 
+def _yeses_lines(facts: JogFacts) -> list[str | None]:
+    """'N of your yeses not built yet', then new unsorted answers on their own line."""
+    if facts.yeses_open is None:
+        return []
+    unsorted = None
+    if facts.yeses_unsorted:
+        noun = "answer" if facts.yeses_unsorted == 1 else "answers"
+        unsorted = f"{facts.yeses_unsorted} new {noun} not sorted yet"
+    return [f"{facts.yeses_open} of your yeses not built yet", unsorted]
+
+
 def _choices_line(facts: JogFacts, story: int) -> str | None:
     if not facts.choices:
         return None
@@ -232,18 +302,35 @@ def _helpers_line(facts: JogFacts) -> str | None:
     return f"**Helpers working:** {' · '.join(_plain(h) for h in facts.helpers)}"
 
 
+def _here_line(facts: JogFacts) -> str | None:
+    if not facts.here:
+        return None
+    return f"**Also working here:** {' · '.join(_plain(h) for h in facts.here)}"
+
+
+def _runs_here(facts: JogFacts) -> bool:
+    """Jog by folder: this folder's own helpers or other chats are running."""
+    return facts.by_folder and bool(facts.helpers or facts.here)
+
+
 def _busy_head(facts: JogFacts) -> str:
     """The list's heading; when none of the projects is running (they wait on them or
     finished), the white "nothing running" dot comes first, so it is never wrong."""
-    running = any(not line.startswith(_DOTS) or line.startswith(RUNNING) for line in facts.busy)
-    head = "**Busy projects:**\n"
+    running = _runs_here(facts) or any(
+        not line.startswith(_DOTS) or line.startswith(RUNNING) for line in facts.busy
+    )
+    head = OTHER_FOLDERS if facts.by_folder else "**Busy projects:**\n"
     return head if running or not facts.status_read else f"{NOTHING_RUNNING}\n\n{head}"
 
 
 def _busy_line(facts: JogFacts) -> str | None:
     if not facts.busy:
-        return NOTHING_RUNNING if facts.status_read else None
-    return _busy_head(facts) + _joined([_dotted(line) for line in facts.busy])
+        return NOTHING_RUNNING if facts.status_read and not _runs_here(facts) else None
+    return _busy_head(facts) + _joined([_entry(facts, line) for line in facts.busy])
+
+
+def _entry(facts: JogFacts, line: str) -> str:
+    return _folder_line(line) if facts.by_folder else _dotted(line)
 
 
 def _deck_line(facts: JogFacts) -> str | None:
@@ -285,8 +372,9 @@ def _helpers_fit(facts: JogFacts, shown: int | None) -> str | None:
 def _busy_fit(facts: JogFacts, shown: int | None) -> str | None:
     if not facts.busy or shown is None or shown >= len(facts.busy):
         return _busy_line(facts)
-    lines = [_dotted(line) for line in facts.busy[:shown]]
-    lines.append(f"• +{len(facts.busy) - shown} more busy (ask what's running)")
+    lines = [_entry(facts, line) for line in facts.busy[:shown]]
+    more = "folders" if facts.by_folder else "busy"
+    lines.append(f"• +{len(facts.busy) - shown} more {more} (ask what's running)")
     return _busy_head(facts) + _joined(lines)
 
 
@@ -305,10 +393,13 @@ def _body(
         f"**Where we are:** {_plain(_short(facts.now, story))}" if facts.now else None,
         f"**Last thing done:** {_plain(_short(facts.last, story))}" if facts.last else None,
         _waiting_line(facts),
+        *_yeses_lines(facts),
         f"**Next:** {_plain(_short(facts.next, story))}" if facts.next else None,
         _choices_line(facts, story),
         _helpers_fit(facts, helpers),
+        _here_line(facts),
         _busy_fit(facts, busy),
+        facts.claude_use or None,
         _deck_line(facts) if deck else None,
     ]
     # A blank line between story lines (The owner, 4 Dec): easier to read on their phone.
@@ -346,9 +437,18 @@ def fit_body(facts: JogFacts, limit: int = MAX_BODY) -> str:
     return body
 
 
-def build_jog_notice(facts: JogFacts, *, level: NoticeLevel, footer: str) -> Notice:
-    """The card: folder on top, the story in plain words, the technical line small."""
-    body = fit_body(facts)
+def build_jog_notice(
+    facts: JogFacts, *, level: NoticeLevel, footer: str, last_line: str = ""
+) -> Notice:
+    """The card: folder on top, the story in plain words, the technical line small.
+
+    ``last_line`` (the cards-waiting cue) ends the card and is never trimmed away.
+    """
+    if last_line:
+        body = fit_body(facts, MAX_BODY - len(last_line) - 2)
+        body = f"{body}\n\n{last_line}" if body else last_line
+    else:
+        body = fit_body(facts)
     # Checked here, before send_notice, so Discord never slices the card.
     assert len(body) <= MAX_BODY
     return Notice(

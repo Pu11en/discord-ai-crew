@@ -22,7 +22,13 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any
 
-from .. import ultraplan_rules, ultraplan_switches, ultraplan_workers
+from .. import (
+    deck_refill,
+    project_channels,
+    ultraplan_rules,
+    ultraplan_switches,
+    ultraplan_workers,
+)
 from ..deck_cards import writer_from_env as deck_writer_from_env
 from ..ultraplan import build_piece_message, find_main, is_ultraplan
 from ..ultraplan import thread_id as ultraplan_thread_id
@@ -101,6 +107,7 @@ class LiveWork:
         return out
 
     async def deliver(self, folder: str, words: str, *, key: str) -> bool:
+        await project_channels.unpark(self._cog(), folder)  # back from 💤 PARKED first
         pool = self._pool()
         if pool is not None and uses_worker(folder):  # switch-over: trial / go back
             await pool.feed(folder, pretty(folder), words, piece=f"fixed:{key}")
@@ -133,6 +140,8 @@ class LiveWork:
                     resume_latest=True,
                     posted_sink=on_posted,
                 )
+                # Its turn ended: a Deck tab left dry wakes the project's main chat.
+                await deck_refill.after_ultraplan(self.server, [folder])
             except Exception:
                 logger.warning("Ultraplan fixed rules: relay to %s failed", main, exc_info=True)
             finally:

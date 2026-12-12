@@ -76,6 +76,14 @@ def auto_handoff_percent() -> int | None:
     return value if 0 < value < 100 else None
 
 
+def compact_in_place_dirs() -> set[str]:
+    """``CCDB_COMPACT_IN_PLACE_DIRS``: comma-separated folders whose chats never move to a
+    part 2 and are never asked; they keep going in one thread and Claude compacts itself
+    (The owner, 9 Dec: the blockcraft character design chat "should auto compact")."""
+    raw = os.environ.get("CCDB_COMPACT_IN_PLACE_DIRS", "")
+    return {os.path.normpath(p.strip()) for p in raw.split(",") if p.strip()}
+
+
 def _snapshot(path: Path) -> tuple[int, str] | None:
     """``(mtime_ns, text)`` of a notes file, or ``None`` when it is not there."""
     try:
@@ -116,6 +124,9 @@ class ContextNudger:
         try:
             record = await self._chat.repo.get(thread.id)
             if record is None:
+                return
+            folder = getattr(record, "working_dir", None)
+            if folder and os.path.normpath(str(folder)) in compact_in_place_dirs():
                 return
             percent = auto_handoff_percent()
             if (

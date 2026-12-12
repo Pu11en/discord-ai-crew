@@ -45,6 +45,25 @@ def _lessons(lessons: list[str] | None) -> str:
     return f"{head}\n{_bullets(lessons)}\n"
 
 
+def _reuse(part: Part) -> str:
+    if any(card.lower().startswith("reuse first") for card in part.cards):
+        return (
+            "Reuse what the 'Reuse first' card names, as it is; hand-writing what it already "
+            "does is a finding.\n"
+        )
+    return (
+        "No card names code to reuse, so do code research first (the build-researcher skill): "
+        "find proven libraries or repos that already do this, check each is real, maintained and "
+        "licensed for this use, reuse the best as it is and name it in your progress file.\n"
+    )
+
+
+_IMPOSSIBLE = (
+    "If a works-when line cannot be met as written (it promises something impossible), stop and "
+    'report surprise with a summary starting "Impossible:" and the reason; never fake a pass.\n'
+)
+
+
 def screenshot_path(build: Build, part: Part) -> str:
     """Where a part saves the screenshot of its try-it version (outside the repo)."""
     return os.path.join(os.path.dirname(build.merge_worktree), "screens", f"{part.name}.png")
@@ -95,8 +114,9 @@ Build order (other parts run at the same time in their own worktrees; stay insid
 {before}Where: worktree {part.worktree}, branch {part.branch}.
 Project rules: AGENTS.md / CLAUDE.md here.
 {build.rules}
-Rules: tests first, smallest change, commit on this branch. No push, PR, deploy, restart,
-paid tools or messages to people. Never ask the owner anything and never open helpers.
+{_reuse(part)}{_IMPOSSIBLE}Rules: tests first, smallest change, commit on this branch.
+No push, PR, deploy, restart, paid tools or messages to people. Never ask the owner anything and
+never open helpers.
 When it works: commit, run the project's checks, then report built:
 {built}
 A surprise (needs the owner's decision, outside the plan, money, publishing, a client's live system):
@@ -105,8 +125,13 @@ stop this part only and report it with the questions for the owner:
 Then end your turn; the bot closes this session when the checker passes."""
 
 
-def checker_prompt(build: Build, part: Part, url: str) -> str:
-    """The brief of a fresh checker: it never saw the part's chat."""
+def checker_prompt(build: Build, part: Part, url: str, *, lessons: list[str] | None = None) -> str:
+    """The brief of a fresh checker: it never saw the part's chat (sees the builder lessons)."""
+    taught = (
+        f"Lessons the builder was given (a break of one is a finding):\n{_bullets(lessons)}\n"
+        if lessons
+        else ""
+    )
     verdict = _report(
         url,
         '{"part": "' + part.name + '", "kind": "check", "thread_id": "\'$DISCORD_THREAD_ID\'", '
@@ -129,7 +154,7 @@ Read the diff, run the project's tests and checks, and try to break each works-w
 Do not fix or commit anything. A missing test, a skipped line or a claim without evidence is a fail.
 Build rules (obey any CHECKER SCOPE; only normal-use breaks fail, rare crash timing is a note):
 {build.rules}
-Builder's note: {part.proof or "(none)"}
+{taught}Builder's note: {part.proof or "(none)"}
 Report once, then end your turn:
 {verdict}"""
 
@@ -174,7 +199,7 @@ The note from the planning chat (The owner's answers, or what to do differently)
 Carry on from where you stopped, with the same rules, and report built when it works."""
 
 
-def stopped_prompt(build: Build, part: Part) -> str:
+def stopped_prompt(build: Build, part: Part, *, strike: str = "") -> str:
     """Wakes the planning session: one part stopped.
 
     Outside plan mode nothing goes on the Deck (The owner, 5 Dec): a stop with no real choice
@@ -190,7 +215,26 @@ def stopped_prompt(build: Build, part: Part) -> str:
     )
     resume = f"""curl -s -X POST "$CCDB_API_URL/api/builds/{build.id}/resume" {_AUTH} \\
   -d '{{"part": "{part.name}", "note": "<what to do differently, or their answers>"}}'"""
-    if part.surprise_cards:
+    if strike == "redesign":
+        todo = f"""It failed its check twice. Stop patching: step back and redesign it, per the
+ultrabuild skill's step-back steps:
+1. Look for existing code to reuse: a proven library or repo that already does this job,
+   reused as-is (build-researcher).
+2. A fresh design review by the second AI (Astra), which also asks whether a works-when line
+   promises the impossible.
+3. Shrink or split the part at a clean boundary; simplest thing that meets their need.
+Save the design as a file in the project, then resume the part with a note pointing at it.
+The resume starts a fresh builder session in the same worktree:
+{resume}
+Send the owner no message about this; log it in the plan file."""
+    elif strike == "ask":
+        todo = f"""It failed its check {part.failed_checks} times, twice since its new design.
+Do not design it a third time. Ask the owner right here in this chat, marked urgent (never a Deck card),
+in plain words, what to do with this part, lettered choices, your pick marked (for example:
+A drop it from this build, B keep the parts that work and leave it for later, C one more
+try with their own idea). When he answers, resume the part:
+{resume}"""
+    elif part.surprise_cards:
         todo = f"""It needs the owner's choice. Ask them right here in this chat, marked urgent (never a
 Deck card: builds are not plan mode), in their words, lettered choices, your pick marked:
 {_bullets(part.surprise_cards)}
@@ -206,6 +250,21 @@ only he can make is asked, right here in this chat, marked urgent (never a Deck 
 Reason: {part.note}
 {scope}
 {todo}"""
+
+
+def held_up_prompt(build: Build, slow: list[str], merged: list[str]) -> str:
+    """Wakes the planning session once: one part holds the build up (q483 D)."""
+    return f"""[ULTRABUILD — build {build.title} ({build.id}): held up by {", ".join(slow)}]
+{", ".join(slow)} has been building for over two hours while these parts already passed
+and merged into the build branch {build.branch}: {", ".join(merged)}.
+Per the ultrabuild skill's held-up step, merge the finished parts into the main branch now:
+1. Run the project's full checks (make verify) on the build branch first.
+2. If they pass, merge the build branch into the main branch locally, with a commit.
+   No push, no restart: they go live at the next batched restart.
+3. Tell the owner one line in plain words, for example: "The finished parts of {build.title}
+   are in the main code now; they go live at the next restart."
+The build keeps going; {", ".join(slow)} merges later as usual. If the checks fail, fix it
+the proper way or leave main untouched, and log it in the plan file."""
 
 
 def paused_prompt(build: Build) -> str:
@@ -229,7 +288,23 @@ def _lessons_ask(build: Build, cmd: str) -> str:
     )
 
 
-def finished_prompt(build: Build, *, lessons_cmd: str = "") -> str:
+def _checklist_ask(build: Build, cmd: str) -> str:
+    if not cmd:
+        return ""
+    seen = []
+    if any(e.endswith("whole try failed") for e in build.events):
+        seen.append("- the whole-thing try failed after the part checks passed")
+    hints = "Seen in this build:\n" + "\n".join(seen) + "\n" if seen else ""
+    return (
+        "\nCompare what each checker passed with anything that failed later (the whole-thing "
+        "try, a fix after merge, the owner's own use) and add one checklist line for each real "
+        "checker miss, as a check the next checker runs (none if there was no miss):\n"
+        f"{hints}"
+        f'{cmd} add --build {build.id} "Checklist: <what to check>"'
+    )
+
+
+def finished_prompt(build: Build, *, lessons_cmd: str = "", numbers: str = "") -> str:
     if build.go_live == "plan":
         nxt = (
             "Next: run the project's full checks on that branch, merge it into the project's main "
@@ -238,8 +313,9 @@ def finished_prompt(build: Build, *, lessons_cmd: str = "") -> str:
     else:
         nxt = (
             "Next: run the project's full checks on that branch. Leave it on the build branch: "
-            "merging into main or putting it live needs the owner's own yes, so ask them in this chat "
-            "(A merge and put live, B merge only, C leave it on the branch; your pick marked), "
+            "merging into main or putting it live needs the owner's own yes, so ask them in this "
+            "chat, marked urgent (A merge and put live, B merge only, C leave it on the branch; "
+            "your pick marked), "
             "never a Deck card."
         )
     proofs = "\n".join(f"- {p.name}: {p.proof or 'checked'}" for p in build.parts)
@@ -262,7 +338,8 @@ All {len(build.parts)} parts were built, checked by a separate checker and merge
 {build.branch} (worktree {build.merge_worktree}, from {build.base[:12]}).
 Proof per part:
 {proofs}
-{whole}{pictures}{nxt}{_lessons_ask(build, lessons_cmd)}
+{whole}{pictures}{numbers}\
+{nxt}{_lessons_ask(build, lessons_cmd)}{_checklist_ask(build, lessons_cmd)}
 Then tell the owner in one short message: what was built, the proof, what is left, how to undo."""
 
 

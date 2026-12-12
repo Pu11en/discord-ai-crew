@@ -652,13 +652,25 @@ class TestSelfClose:
         await asyncio.sleep(0.05)
         assert fx.cog.deliver_relayed_message.await_count == 1
 
-    async def test_reopened_helper_reports_its_next_close_too(self, fx: _Fixture) -> None:
+    async def test_reopened_helper_reports_its_next_close_too(
+        self, fx: _Fixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Control the two close times instead of depending on the host wall clock.
+        close = fx.api.lifecycle.close
+        stamps = iter(("2026-12-01 09:00:00", "2026-12-01 09:00:01"))
+
+        async def close_at_known_time(*args, **kwargs):
+            outcome = await close(*args, **kwargs)
+            assert outcome.record is not None
+            outcome.record.close_requested_at = next(stamps)
+            return outcome
+
+        monkeypatch.setattr(fx.api.lifecycle, "close", close_at_known_time)
         await _child(fx, CHILD_A)
         url = f"/api/threads/{CHILD_A}/close"
         await fx.client.post(url, json={"done": True, "result": "fixed in 4e22cb7"})
         await _wait_for(lambda: fx.cog.deliver_relayed_message.await_count == 1)
         await fx.api.session_repo.reopen(CHILD_A)
-        await asyncio.sleep(1.1)  # a new close is asked for at a later second
         await fx.client.post(url, json={"done": True, "result": "fixed again in 5f33dc8"})
         await _wait_for(lambda: fx.cog.deliver_relayed_message.await_count == 2)
         assert "5f33dc8" in fx.cog.deliver_relayed_message.await_args.args[1]
